@@ -8,6 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { requiresSafetyReview } from "../src/lib/catalogCopy.ts";
+import { parseAgentKeys, authenticateAgent, prepareAgentProduct, decodeAgentImage, AgentProductError, AGENT_PRODUCT_EXAMPLE, AGENT_RULES } from "./agent-api.ts";
 import { authoritativeCart, CheckoutValidationError } from "./checkout-safety.ts";
 import { explicitTaxRate, shortageHold, shortageMessage, safeUploadLimit } from "./launch-hardening.ts";
 import { createAdminAuth, readCookie, originAllowed, trackingToken, verifyTrackingToken, publicTrackingView } from "./admin-auth.ts";
@@ -335,6 +336,7 @@ app.post("/api/stripe/webhook", express.raw({type:"application/json",limit:"1mb"
 });
 // Authenticate large media uploads before allocating their body; other routes have a small cap.
 app.use("/api/admin/media/upload", requireAdmin, express.json({limit:uploadBodyLimit}));
+app.use("/api/agent/media", express.json({limit:"11mb"}));
 app.use(express.json({ limit: "1mb" }));
 app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 app.use("/uploads", express.static(UPLOAD_DIR));
@@ -827,6 +829,68 @@ app.get("/api/products", async (request, response) => {
   const products = await getProductsDb();
   // Public callers do not receive draft listings, supplier links or wholesale costs.
   response.set("Cache-Control","no-store").json({ products: isAdminRequest(request) ? products : publicStorefrontProducts(products) });
+});
+
+// Scoped AI-agent API: draft-only product management with bearer keys (AGENT_API_KEYS). No cookies, so no CSRF surface.
+const agentKeys = parseAgentKeys(process.env.AGENT_API_KEYS);
+const agentFailures = new Map<string, {count:number; until:number}>();
+function agentAudit(agent: string, action: string, detail: Record<string, unknown>) {
+  try { fs.appendFileSync(path.join(process.cwd(), "server", "agent-audit.log"), JSON.stringify({ at: new Date().toISOString(), agent, action, ...detail }) + "\n"); } catch { /* audit is best effort */ }
+}
+function requireAgent(request: express.Request, response: express.Response, next: express.NextFunction) {
+  const ip = request.ip || "unknown";
+  const failed = agentFailures.get(ip);
+  if (failed && failed.until > Date.now() && failed.count >= 10) return response.status(429).json({ error: "Too many failed attempts. Try again later." });
+  const agent = agentKeys.length ? authenticateAgent(request.get("Authorization"), agentKeys) : null;
+  if (!agent) {
+    if (agentFailures.size > 5000) agentFailures.clear();
+    agentFailures.set(ip, { count: (failed && failed.until > Date.now() ? failed.count : 0) + 1, until: failed && failed.until > Date.now() ? failed.until : Date.now() + 15 * 60 * 1000 });
+    return response.status(agentKeys.length ? 401 : 503).json({ error: agentKeys.length ? "Valid agent key required." : "Agent API is not configured." });
+  }
+  (request as any).agent = agent;
+  next();
+}
+app.get("/api/agent/template", requireAgent, (_request, response) => {
+  response.set("Cache-Control", "no-store").json({ rules: AGENT_RULES, example: AGENT_PRODUCT_EXAMPLE });
+});
+app.get("/api/agent/products", requireAgent, async (_request, response) => {
+  const products = await getProductsDb();
+  response.set("Cache-Control", "no-store").json({ products: products.map((p: any) => ({ id: p.id, name: p.name, status: p.status, niche: p.niche, inventory: p.inventory, images: (p.images || []).length, editableByAgent: p.status !== "Active" })) });
+});
+app.get("/api/agent/products/:id", requireAgent, async (request, response) => {
+  const product = (await getProductsDb()).find((p: any) => p.id === request.params.id);
+  if (!product) return response.status(404).json({ error: "Product not found" });
+  response.set("Cache-Control", "no-store").json({ product });
+});
+app.put("/api/agent/products/:id", requireAgent, async (request, response) => {
+  const agent = (request as any).agent.name;
+  try {
+    const id = String(request.params.id || "");
+    const existing = (await getProductsDb()).find((p: any) => p.id === id);
+    const product = productSchema.parse(prepareAgentProduct(id, request.body, existing));
+    await upsertProductDb(product);
+    agentAudit(agent, existing ? "update" : "create", { id, status: product.status });
+    response.status(existing ? 200 : 201).json({ product });
+  } catch (error: any) {
+    if (error instanceof AgentProductError) { agentAudit(agent, "rejected", { id: request.params.id, reason: error.message }); return response.status(error.status).json({ error: error.message }); }
+    if (error?.issues) return response.status(422).json({ error: "Product failed validation.", issues: error.issues.map((i: any) => ({ path: i.path.join("."), message: i.message })) });
+    console.error("Agent product save failed:", error instanceof Error ? error.message : "unknown");
+    response.status(500).json({ error: "Could not save product." });
+  }
+});
+app.post("/api/agent/media", requireAgent, async (request, response) => {
+  const agent = (request as any).agent.name;
+  try {
+    const image = decodeAgentImage(request.body?.dataUrl, 8 * 1048576);
+    const fileName = `${crypto.randomUUID()}${image.extension}`;
+    fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+    fs.writeFileSync(path.join(UPLOAD_DIR, fileName), image.bytes);
+    agentAudit(agent, "media", { fileName, bytes: image.bytes.length });
+    response.status(201).json({ path: `/uploads/${fileName}` });
+  } catch (error: any) {
+    if (error instanceof AgentProductError) return response.status(error.status).json({ error: error.message });
+    response.status(500).json({ error: "Could not store image." });
+  }
 });
 
 app.get("/api/admin/catalog", requireAdmin, async (_request, response) => {
