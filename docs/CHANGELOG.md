@@ -10,6 +10,11 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## v1.27.0 - 2026-12-30
+
+### Added
+- Draft-only agent product API (`/api/agent/*`) with scoped bearer keys, product template endpoint, validated product saves, image upload with content checks, rate-limited auth and an audit log. Agents cannot publish or edit live products. See docs/AGENT_API.md.
+
 ## v1.26.0 - 2026-12-29 (review candidate)
 
 ### Added
