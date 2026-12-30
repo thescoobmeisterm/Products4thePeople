@@ -7,6 +7,48 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## v1.26.0 - 2026-12-29 (review candidate)
+
+### Added
+- Secure server-side admin sessions, sign-in rate limits, protected customer records and tokenized guest shipment tracking.
+- Signed Stripe webhook and shared return-page reconciliation, database idempotent order insert and real-stock settlement after confirmed live payment; review remains required.
+- Twelve more researched product drafts and separate concept visuals for internal sourcing review; 23 total draft candidates.
+- Google SEO checklist, canonical root and server-rendered approved links, meaningful unknown path 404.
+
+### Fixed
+- Full server TypeScript check now passes; GitHub deployment runs the automated checks. Research imports no longer invent stock, supplier costs or unrelated stock photos.
+- Remove client-bundled admin and Medusa API credentials and simulated customer authentication. Backend integrations use the authenticated server.
+- Responsive shared cart, variant quantities, retained session cart, visible errors, server-calculated checkout estimates and better product media loading.
+- Remove misleading fixed shipping/return promises; actual fulfillment policy remains an owner approval gate.
+
+## v1.25.0 - 2026-12-29 (review candidate)
+
+### Added
+- Owner-gated HTML catalog/product pages, canonical links, Product structured data, robots and sitemap, live ChatGPT JSONL and Google XML discovery feeds.
+- Modern responsive storefront style, clearer commerce disclosures and documented first-sale launch gate.
+- Eleven research product drafts prepared for review, with zero inventory and unverified supplier costs.
+
+### Fixed
+- Configured PostgreSQL outages fail closed instead of routing catalog writes into a fallback database.
+- Server validates product IDs, stock, options and catalog prices; shipping threshold and tax come from server policy. Checkout and simulator require explicit enablement; new orders remain in review.
+- Public product API omits internal sourcing and cost data; admin catalog has separate authenticated endpoint. Full auth and payment reconciliation still require staging work.
+- Consistent display of decimal prices and reviewed product links.
+
+## v1.24.2 - 2026-12-29
+
+### Fixed
+- Separate public catalog loading from admin-only orders, contacts and settings; a media error no longer replaces the live product catalog.
+- Preserve an intentionally empty catalog; seed reset remains an explicit admin operation. Label offline previews and block new checkout attempts when the live catalog is unavailable.
+- Remove simulated sales counts, sample testimonials and generated customer reviews from public surfaces. Show featured products and real attached media instead.
+- Improve empty search results and accessible search label; preserve selected options when adding a product, including multiple options and the mobile cart button.
+- Stop automatically changing storefront availability from offline sample products.
+
+## v1.24.1 - 2026-12-29
+
+### Fixed
+- Use explicitly attached product photographs consistently across listing cards, quick views, galleries, related products, and wishlists; preserve variant image order.
+- Replace unrelated category stock-photo fallbacks with 38 distinct, clearly labeled generated product illustrations for matching seed products. Unknown products and failed image links use an honest pending-photo state.
+
 ## v1.24.0 - 2026-06-24
 
 ### Added

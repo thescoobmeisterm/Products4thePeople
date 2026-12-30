@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="900" viewBox="0 0 1200 900" role="img" aria-labelledby="title description">
+  <title id="title">Product photo pending</title><desc id="description">No verified product photograph is available yet.</desc>
+  <rect width="1200" height="900" fill="#f4f2ed"/>
+  <rect x="460" y="267" width="280" height="212" rx="18" fill="none" stroke="#788279" stroke-width="12"/>
+  <circle cx="535" cy="337" r="24" fill="#788279"/>
+  <path d="M475 451l73-70 57 45 58-63 62 88" fill="none" stroke="#788279" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="600" y="555" text-anchor="middle" fill="#29382e" font-family="Arial, sans-serif" font-weight="700" font-size="43">Product photo pending</text>
+  <text x="600" y="610" text-anchor="middle" fill="#4a574e" font-family="Arial, sans-serif" font-size="28">Actual product image not available yet</text>
+</svg>

@@ -14,9 +14,13 @@ export type ApiProduct = {
   priority: number;
   aliexpressSearchUrl: string;
   contentAngle: string;
+  customerDescription?: string;
+  publicDetailsApproved?: boolean;
+  safetyReviewApproved?: boolean;
   status: "Active" | "Review" | "Draft";
   inventory: number;
   images?: string[];
+  draftConceptImage?: string;
   trustBadges?: string[];
   productHighlights?: Array<{
     id: string;
@@ -182,13 +186,11 @@ export type SupplierProduct = {
 };
 
 const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL || "/api").replace(/\/$/, "");
-const adminHeaders = {
-  "x-admin-email": import.meta.env.VITE_ADMIN_EMAIL || "admin@products4thepeople.com",
-  "x-admin-password": import.meta.env.VITE_ADMIN_PASSWORD || "change-this-password",
-};
-
 export async function getProducts() {
-  return apiFetch<{ products: ApiProduct[] }>("/products");
+  return apiFetch<{ products: ApiProduct[] }>("/products", { signal: AbortSignal.timeout(12000) }, false);
+}
+export async function getAdminProducts() {
+  return apiFetch<{ products: ApiProduct[] }>("/admin/catalog", { signal: AbortSignal.timeout(12000) });
 }
 
 export async function saveProduct(product: ApiProduct) {
@@ -233,7 +235,7 @@ export async function createOrder(order: ApiOrderInput) {
   return apiFetch<{ order: ApiOrder }>("/orders", {
     method: "POST",
     body: JSON.stringify(order),
-  });
+  }, false);
 }
 
 export async function saveOrders(orders: Array<ApiOrder & { source?: "local" | "medusa" }>) {
@@ -299,7 +301,7 @@ export async function deleteContact(email: string) {
 }
 
 export async function getMediaAssets() {
-  return apiFetch<{ assets: MediaAsset[] }>("/media");
+  return apiFetch<{ assets: MediaAsset[] }>("/media", { signal: AbortSignal.timeout(12000) }, false);
 }
 
 export async function getAdminMediaAssets() {
@@ -744,12 +746,12 @@ export async function getSeoDashboard() {
   return apiFetch<SeoDashboardStats>("/admin/seo/dashboard");
 }
 
-async function apiFetch<T>(path: string, options: RequestInit = {}) {
+async function apiFetch<T>(path: string, options: RequestInit = {}, useAdminHeaders = true) {
   const response = await fetch(`${apiBaseUrl}${path}`, {
     ...options,
+    credentials: useAdminHeaders ? "include" : "omit",
     headers: {
       "content-type": "application/json",
-      ...adminHeaders,
       ...options.headers,
     },
   });

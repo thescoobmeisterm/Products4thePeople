@@ -1,4 +1,4 @@
-import Medusa from "@medusajs/js-sdk";
+
 
 export type MedusaConnection = {
   baseUrl: string;
@@ -55,53 +55,21 @@ type MedusaOrderListResponse = {
   count: number;
 };
 
-export function createMedusaSdk({ baseUrl, apiKey }: MedusaConnection) {
-  return new Medusa({
-    baseUrl: baseUrl.replace(/\/$/, ""),
-    apiKey: apiKey || undefined,
-    auth: {
-      type: "jwt",
-      jwtTokenStorageMethod: "memory",
-    },
-  });
-}
-
-export async function listMedusaProducts(connection: MedusaConnection) {
-  const sdk = createMedusaSdk(connection) as unknown as {
-    admin: {
-      product: {
-        list: (query?: Record<string, unknown>) => Promise<MedusaProductListResponse>;
-      };
-    };
-  };
-
-  return sdk.admin.product.list({
-    limit: 100,
-    fields: "id,title,subtitle,description,status,handle,metadata,*variants,*images",
-  });
-}
-
-export async function listMedusaOrders(connection: MedusaConnection) {
-  const sdk = createMedusaSdk(connection) as unknown as {
-    admin: {
-      order: {
-        list: (query?: Record<string, unknown>) => Promise<MedusaOrderListResponse>;
-      };
-    };
-  };
-
-  return sdk.admin.order.list({
-    limit: 100,
-    fields: "id,email,status,display_id,created_at,total,subtotal,currency_code,shipping_address,*items",
-  });
-}
-
-export async function testMedusaConnection(connection: MedusaConnection) {
-  const response = await fetch(`${connection.baseUrl.replace(/\/$/, "")}/health`, {
-    method: "GET",
-  });
-
-  if (!response.ok) {
-    throw new Error(`Medusa health check returned ${response.status}`);
+const apiBase=(import.meta.env.VITE_API_BASE_URL || "/api").replace(/\/$/,"");
+async function medusaFetch<T>(path:string):Promise<T>{
+  const response=await fetch(apiBase+"/medusa/"+path,{credentials:"include",cache:"no-store"});
+  if(!response.ok) {
+    const error=await response.json().catch(()=>null);
+    throw new Error(error?.error || `Medusa request failed (${response.status})`);
   }
+  return response.json() as Promise<T>;
+}
+export async function listMedusaProducts(_connection: MedusaConnection) {
+  return medusaFetch<MedusaProductListResponse>("products");
+}
+export async function listMedusaOrders(_connection: MedusaConnection) {
+  return medusaFetch<MedusaOrderListResponse>("orders");
+}
+export async function testMedusaConnection(_connection: MedusaConnection) {
+  return medusaFetch<{ok:boolean}>("health");
 }

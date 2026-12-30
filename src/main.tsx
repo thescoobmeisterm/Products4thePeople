@@ -64,6 +64,7 @@ import {
   createOrder,
   getOrders,
   getProducts,
+  getAdminProducts,
   removeProduct,
   replaceProducts,
   saveProduct as saveApiProduct,
@@ -143,6 +144,11 @@ import {
   type Experiment,
   type ExperimentVariant,
 } from "./lib/api";
+import { resolveProductImageUrls } from "./lib/productImages";
+import { consumerCopy, requiresSafetyReview } from "./lib/catalogCopy";
+import { selectCatalog, splitCartKey, hasRequiredOptions } from "./lib/storefrontSafety";
+import { parsePricingPolicy, parseCartStorage, chooseCheckoutStorefront, cartQuantityLimit, cartEstimates, selectedOptionLabels, type PricingPolicy } from "./lib/storefrontUX";
+import { getCatalogIllustration, isCatalogIllustration } from "./lib/catalogIllustrations";
 import "./styles.css";
 
 type Niche = "beauty" | "pets" | "home" | "fitness" | "automotive";
@@ -164,9 +170,13 @@ type Product = {
   priority: number;
   aliexpressSearchUrl: string;
   contentAngle: string;
+  customerDescription?: string;
+  publicDetailsApproved?: boolean;
+  safetyReviewApproved?: boolean;
   status: ProductStatus;
   inventory: number;
   images?: string[];
+  draftConceptImage?: string;
   trustBadges?: string[];
   productHighlights?: ProductHighlight[];
   faqs?: ProductFaq[];
@@ -325,8 +335,7 @@ const pendingCheckoutKey = "p4tp-pending-checkout";
 const leadStorageKey = "p4tp-marketing-leads";
 const abandonedCartStorageKey = "p4tp-abandoned-carts";
 const emailPopupDismissedKey = "p4tp-email-popup-dismissed";
-const adminEmail = import.meta.env.VITE_ADMIN_EMAIL || "admin@products4thepeople.com";
-const adminPassword = import.meta.env.VITE_ADMIN_PASSWORD || "change-this-password";
+const adminEmail = "admin@products4thepeople.com"; // display fallback, never proof of identity
 const storefrontApiBaseUrl = (import.meta.env.VITE_API_BASE_URL || "/api").replace(/\/$/, "");
 
 function apiUrl(path: string) {
@@ -335,24 +344,40 @@ function apiUrl(path: string) {
 }
 
 function adminRequestHeaders(extra: Record<string, string> = {}) {
-  return {
-    "x-admin-email": adminEmail,
-    "x-admin-password": adminPassword,
-    ...extra,
-  };
+  return extra;
 }
-
-function saveAdminSession(email = adminEmail) {
-  localStorage.setItem(
-    adminSessionKey,
-    JSON.stringify({ email: email.trim().toLowerCase(), isAdmin: true, signedInAt: new Date().toISOString() }),
-  );
+function apiRequest(url:string, options:RequestInit={}) {
+  return fetch(url,{...options,credentials:"include"});
 }
-
+async function readAdminSession() {
+  try {
+    const response=await apiRequest(apiUrl("/admin/session"), {cache:"no-store"});
+    if (!response.ok) return {authenticated:false,email:""};
+    const data=await response.json();
+    return {authenticated:data.authenticated===true,email:typeof data.email==="string"?data.email:""};
+  } catch { return {authenticated:false,email:""}; }
+}
 function clearUnifiedAuthSession() {
-  localStorage.removeItem(adminSessionKey);
-  localStorage.removeItem("p4tp_customer");
+  // Migration cleanup only: old browser assertions are not credentials.
+  try { localStorage.removeItem(adminSessionKey); localStorage.removeItem("p4tp_customer"); } catch {}
 }
+async function revokeAdminSession() {
+  const response=await apiRequest(apiUrl("/admin/logout"),{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});
+  if(!response.ok) throw new Error("Could not sign out. Please retry.");
+  clearUnifiedAuthSession();
+}
+const initialTrackingLink = (() => {
+  const hash=window.location.hash;
+  const params=new URLSearchParams(window.location.search);
+  const match=/^#track\/([^/]+)\/([A-Za-z0-9_-]{43})$/.exec(hash);
+  let result={id:params.get("track_order") || "",token:params.get("track_token") || ""};
+  if(match) { try { result={id:decodeURIComponent(match[1]),token:match[2]}; } catch { result={id:"",token:""}; } }
+  if(match || result.token) {
+    params.delete("track_order"); params.delete("track_token");
+    window.history.replaceState({}, "", window.location.pathname+(params.size?"?"+params.toString():"")+(match?"#general":window.location.hash));
+  }
+  return result;
+})();
 
 const marketingConfig = {
   ga4MeasurementId: import.meta.env.VITE_GA4_MEASUREMENT_ID || "",
@@ -424,7 +449,7 @@ const storefrontNiches: Record<StorefrontMode, StorefrontNicheConfig> = {
     bodyFont: "Poppins",
     collections: ["LED Beauty Devices", "Anti-Aging", "Hair Care", "Facial Sculpting", "Self-Care Essentials", "Beauty Bundles"],
     heroHeadline: "Reveal Your Best Self",
-    heroSubheadline: "Science-backed beauty tools designed to help you look refreshed, confident, and radiant from home.",
+    heroSubheadline: "Explore beauty tools and self-care accessories for your routine.",
     ctaText: "Shop Collection",
     secondaryCtaText: "View Bundles",
     logo: "./Logos/GlowTheory_Logo.png",
@@ -501,7 +526,7 @@ const storefrontNiches: Record<StorefrontMode, StorefrontNicheConfig> = {
     bodyFont: "Inter",
     collections: ["Massage Recovery", "Cold Therapy", "Mobility", "Compression", "Sleep Optimization", "Recovery Bundles"],
     heroHeadline: "Train Hard. Recover Smarter.",
-    heroSubheadline: "Recovery tools trusted by athletes, lifters, runners, and everyday performers.",
+    heroSubheadline: "Explore recovery and fitness accessories for everyday activities.",
     ctaText: "Start Recovery",
     secondaryCtaText: "View Bundles",
     logo: "./Logos/RecoverLab_Logo.png",
@@ -512,7 +537,7 @@ const storefrontNiches: Record<StorefrontMode, StorefrontNicheConfig> = {
     eyebrow: "Professional Detailing",
     headline: "Your Vehicle. Showroom Ready.",
     offer: "Free shipping over $50 on detailing kits",
-    proof: "Premium detailing products and accessories trusted by enthusiasts.",
+    proof: "Detailing products and accessories for your vehicle.",
     accent: "#E53935",
     soft: "#111318",
     heroImage:
@@ -527,7 +552,7 @@ const storefrontNiches: Record<StorefrontMode, StorefrontNicheConfig> = {
     bodyFont: "Poppins",
     collections: ["Exterior Wash", "Interior Care", "Paint Protection", "Wheels & Tires", "Detailing Tools", "Garage Essentials"],
     heroHeadline: "Your Vehicle. Showroom Ready.",
-    heroSubheadline: "Premium detailing products and accessories trusted by enthusiasts.",
+    heroSubheadline: "Detailing products and accessories for your vehicle.",
     ctaText: "Shop DriveCraft",
     secondaryCtaText: "View Detail Kits",
     logo: "./Logos/DriveCraft_Logo.png",
@@ -667,6 +692,7 @@ function normalizeMediaUrl(url?: string) {
 function App() {
   const [products, setProducts] = React.useState<Product[]>([]);
   const [isBackendLoading, setIsBackendLoading] = React.useState(true);
+  const [catalogAvailable, setCatalogAvailable] = React.useState(false);
   const [stores, setStores] = React.useState<Record<string, StorefrontNicheConfig>>(() => {
     try {
       const stored = localStorage.getItem("p4tp-stores-config");
@@ -687,10 +713,20 @@ function App() {
 
   const [orders, setOrders] = React.useState<Order[]>([]);
   const [orderTrackingDrafts, setOrderTrackingDrafts] = React.useState<Record<string, Partial<OrderTrackingDraft>>>({});
-  const [marketingLeads, setMarketingLeads] = React.useState<MarketingLead[]>(() => loadMarketingLeads());
-  const [abandonedCarts, setAbandonedCarts] = React.useState<AbandonedCart[]>(() => loadAbandonedCarts());
+  const [marketingLeads, setMarketingLeads] = React.useState<MarketingLead[]>([]);
+  const [abandonedCarts, setAbandonedCarts] = React.useState<AbandonedCart[]>([]);
   const [view, setView] = React.useState(() => (isStorefrontHash(window.location.hash) ? "storefront" : "admin"));
-  const [isAdminAuthed, setIsAdminAuthed] = React.useState(() => loadAdminSession());
+  const [isAdminAuthed, setIsAdminAuthed] = React.useState(false);
+  const [authChecking, setAuthChecking] = React.useState(true);
+  React.useEffect(() => {
+    let active=true;
+    clearUnifiedAuthSession();
+    setAuthChecking(true);
+    readAdminSession().then(session=>{
+      if(active){setIsAdminAuthed(session.authenticated);setAuthChecking(false);}
+    });
+    return ()=>{active=false};
+  }, [view]);
   const [activeNiche, setActiveNiche] = React.useState<string>("all");
   const [query, setQuery] = React.useState("");
   const [editingProduct, setEditingProduct] = React.useState<Product | null>(null);
@@ -788,7 +824,7 @@ function App() {
 
   // Auto-switch empty Active stores to Review status
   React.useEffect(() => {
-    if (isBackendLoading) return;
+    if (isBackendLoading || !catalogAvailable || view !== "admin" || !isAdminAuthed) return;
     let updated = false;
     const newStores = { ...stores };
     Object.keys(newStores).forEach((key) => {
@@ -808,7 +844,7 @@ function App() {
       setStores(newStores);
       setNotice("Notice: One or more storefronts switched from Active to Review due to having 0 active products.");
     }
-  }, [isBackendLoading, products, stores]);
+  }, [isBackendLoading, catalogAvailable, view, isAdminAuthed, products, stores]);
   
   // AliExpress URL Importer States & Handler
   const [aliexpressUrl, setAliexpressUrl] = React.useState("");
@@ -970,6 +1006,7 @@ function App() {
     setSettingsStripeKey(config.stripeSecretKey || "");
     setSettingsDatabaseUrl(config.databaseUrl || "");
     setSettingsMedusaUrl(config.medusaBackendUrl || "http://localhost:9000");
+    setMedusaConnection({baseUrl:config.medusaBackendUrl || "http://localhost:9000", apiKey:""});
     setSettingsMedusaKey(config.medusaAdminApiKey || "");
     setSettingsGoogleClientId(config.googleClientId || "");
     setSettingsOpenAiKey(config.openAiApiKey || "");
@@ -991,7 +1028,7 @@ function App() {
   };
 
   const loadSettingsConfig = async () => {
-    const configRes = await fetch(apiUrl("/settings/config"), { headers: adminRequestHeaders() });
+    const configRes = await apiRequest(apiUrl("/settings/config"), { headers: adminRequestHeaders() });
     if (!configRes.ok) return false;
     const config = await configRes.json();
     applySettingsConfig(config);
@@ -1005,7 +1042,7 @@ function App() {
     try {
       const adminHeaders = adminRequestHeaders({ "Content-Type": "application/json" });
       
-      const response = await fetch(apiUrl("/settings/config"), {
+      const response = await apiRequest(apiUrl("/settings/config"), {
         method: "POST",
         headers: adminHeaders,
         body: JSON.stringify({
@@ -1015,8 +1052,8 @@ function App() {
           medusaAdminApiKey: settingsMedusaKey,
           googleClientId: settingsGoogleClientId,
           openAiApiKey: settingsOpenAiKey,
-          adminEmail: settingsAdminEmail,
-          adminPassword: settingsAdminPassword,
+          adminEmail: undefined,
+          adminPassword: undefined,
           publicSiteUrl: settingsPublicSiteUrl,
           publicAppBase: settingsPublicAppBase,
           smsNotifyEnabled: settingsSmsNotifyEnabled,
@@ -1058,56 +1095,42 @@ function App() {
     let isMounted = true;
 
     async function loadBackendData() {
-      try {
-        await loadSettingsConfig();
-      } catch (e) {
-        console.warn("Failed to load environment credentials from settings endpoint:", e);
-      }
-
-      try {
-        const [productResponse, orderResponse, contactResponse, mediaResponse] = await Promise.all([getProducts(), getOrders(), getContacts(), getMediaAssets()]);
-        if (!isMounted) return;
-
-        if (productResponse.products.length === 0) {
-          const seeded = seedProducts.map((product) => ({ ...product, source: "seed" as const }));
-          await replaceProducts(seeded);
-          setProducts(seeded);
-          setNotice("Backend connected. Starter catalog seeded.");
-        } else {
-          setProducts(productResponse.products);
-          setNotice("Backend connected. Catalog, orders, and contacts loaded.");
-        }
-
-        setOrders(orderResponse.orders.map(normalizeStoredOrder));
-        setDbContacts(contactResponse.contacts);
-        setMediaAssets(mediaResponse.assets || []);
-        setIsBackendLoading(false);
-
-      } catch (error) {
-        if (!isMounted) return;
-        setProducts(seedProducts);
-        setIsBackendLoading(false);
-        setNotice(
-          error instanceof Error
-            ? `Backend unavailable: ${error.message}. Showing starter catalog until the API is running.`
-            : "Backend unavailable. Showing starter catalog until the API is running.",
-        );
-      }
+      // Public catalog reads must not depend on access to private admin records.
+      setIsBackendLoading(true);
+      const adminView = view === "admin" && isAdminAuthed;
+      const [catalog, media] = await Promise.allSettled([adminView ? getAdminProducts() : getProducts(), adminView ? getAdminMediaAssets() : getMediaAssets()]);
+      if (!isMounted) return;
+      const catalogState = selectCatalog(catalog, adminView ? [] : seedProducts);
+      setProducts(catalogState.products);
+      setCatalogAvailable(catalogState.available);
+      setNotice(catalogState.available ? "Catalog loaded." : adminView ? "Catalog unavailable. Do not make catalog changes until the backend is restored." : "Backend unavailable. Showing a preview of the starter catalog; checkout is disabled.");
+      if (media.status === "fulfilled" && Array.isArray(media.value.assets)) setMediaAssets(media.value.assets);
+      setIsBackendLoading(false);
     }
-
     void loadBackendData();
-    return () => {
-      isMounted = false;
-    };
+    return () => { isMounted = false; };
+  }, [view, isAdminAuthed]);
+
+  React.useEffect(() => {
+    if (view !== "admin" || !isAdminAuthed) return;
+    let isMounted = true;
+    async function loadAdminData() {
+      const [orderResponse, contactResponse] = await Promise.allSettled([getOrders(), getContacts()]);
+      if (!isMounted) return;
+      if (orderResponse.status === "fulfilled") setOrders(orderResponse.value.orders.map(normalizeStoredOrder));
+      if (contactResponse.status === "fulfilled") setDbContacts(contactResponse.value.contacts);
+      if (orderResponse.status === "rejected" || contactResponse.status === "rejected") {
+        setNotice("Some admin records could not be loaded. Check backend connectivity.");
+      }
+      try { await loadSettingsConfig(); } catch { /* Integration status remains unavailable. */ }
+    }
+    void loadAdminData();
+    return () => { isMounted = false; };
+  }, [view, isAdminAuthed]);
+
+  React.useEffect(() => {
+    try { localStorage.removeItem(leadStorageKey); localStorage.removeItem(abandonedCartStorageKey); } catch {}
   }, []);
-
-  React.useEffect(() => {
-    localStorage.setItem(leadStorageKey, JSON.stringify(marketingLeads));
-  }, [marketingLeads]);
-
-  React.useEffect(() => {
-    localStorage.setItem(abandonedCartStorageKey, JSON.stringify(abandonedCarts));
-  }, [abandonedCarts]);
 
   React.useEffect(() => {
     initializeMarketingTracking();
@@ -1124,7 +1147,7 @@ function App() {
   }, []);
 
   React.useEffect(() => {
-    localStorage.setItem(medusaConfigKey, JSON.stringify(medusaConnection));
+    localStorage.setItem(medusaConfigKey, JSON.stringify({baseUrl:medusaConnection.baseUrl,apiKey:""}));
   }, [medusaConnection]);
 
   React.useEffect(() => {
@@ -1427,12 +1450,7 @@ function App() {
     const response = await createOrder(order);
     const savedOrder: Order = { ...normalizeStoredOrder(response.order), source: "local" };
     setOrders((current) => [savedOrder, ...current]);
-    captureMarketingLead({
-      email: order.email,
-      name: order.customerName,
-      source: "checkout",
-      niche: "general",
-    });
+
     setAbandonedCarts((current) =>
       current.map((cart) =>
         cart.email.toLowerCase() === order.email.toLowerCase() && cart.status === "Open"
@@ -1443,21 +1461,23 @@ function App() {
     return savedOrder.id;
   };
 
-  const loginAdmin = (email: string, password: string) => {
-    if (email.trim().toLowerCase() !== adminEmail.toLowerCase() || password !== adminPassword) {
-      return false;
-    }
-
-    saveAdminSession(adminEmail);
+  const loginAdmin = async (email: string, password: string) => {
+    const response = await apiRequest(apiUrl("/admin/login"),{
+      method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({email,password})
+    });
+    const result=await response.json().catch(()=>null);
+    if(!response.ok || !result?.authenticated) throw new Error(result?.error || "Sign-in unavailable.");
     setIsAdminAuthed(true);
-    setNotice("Admin session started.");
+    setNotice("Authenticated server session started.");
     return true;
   };
 
-  const logoutAdmin = () => {
-    clearUnifiedAuthSession();
-    setIsAdminAuthed(false);
-    window.location.hash = "#admin-login";
+  const logoutAdmin = async () => {
+    try {
+      await revokeAdminSession();
+      setIsAdminAuthed(false);
+      window.location.hash = "#admin-login";
+    } catch(error) { setNotice(error instanceof Error ? error.message : "Could not sign out."); }
   };
 
   const captureMarketingLead = async (lead: Omit<MarketingLead, "id" | "createdAt">) => {
@@ -1467,7 +1487,7 @@ function App() {
     setMarketingLeads((current) => upsertMarketingLead(current, { ...lead, email: normalizedEmail }));
     
     try {
-      await fetch(apiUrl("/contacts"), {
+      await apiRequest(apiUrl("/contacts"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1481,9 +1501,9 @@ function App() {
           couponCode: lead.couponCode || "",
         }),
       });
-      const contactResponse = await getContacts().catch(() => null);
-      if (contactResponse?.contacts) {
-        setDbContacts(contactResponse.contacts);
+      if (view === "admin" && isAdminAuthed) {
+        const contactResponse = await getContacts().catch(() => null);
+        if (contactResponse?.contacts) setDbContacts(contactResponse.contacts);
       }
     } catch (e) {
       console.warn("Failed to sync newsletter contact capture to API backend:", e);
@@ -1512,7 +1532,7 @@ function App() {
       await testApi();
       await testMedusaConnection(medusaConnection);
       setMedusaStatus("Connected");
-      setNotice(`API and Medusa are reachable. Medusa is at ${medusaConnection.baseUrl}.`);
+      setNotice("API and server-configured Medusa are reachable.");
     } catch (error) {
       setMedusaStatus("Unavailable");
       setNotice(error instanceof Error ? error.message : "Backend is unavailable.");
@@ -1670,14 +1690,14 @@ function App() {
     }
   }, []);
 
-  if (view === "storefront" && isBackendLoading) {
+  if ((view === "admin" && authChecking) || (isBackendLoading && (view === "storefront" || isAdminAuthed))) {
     return (
       <main className="store-shell" style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', background: '#f7f9fa', color: '#11191d', padding: '24px' }}>
         <section style={{ display: 'grid', gap: '12px', justifyItems: 'center', textAlign: 'center' }}>
           <Store size={34} />
           <div>
             <p style={{ margin: '0 0 4px', color: '#68777d', fontSize: '13px', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.08em' }}>Products4ThePeople</p>
-            <h1 style={{ margin: 0, fontSize: 'clamp(1.5rem, 4vw, 2.2rem)' }}>Loading storefront</h1>
+            <h1 style={{ margin: 0, fontSize: 'clamp(1.5rem, 4vw, 2.2rem)' }}>{view === "admin" ? "Loading admin catalog" : "Loading storefront"}</h1>
           </div>
         </section>
       </main>
@@ -1687,13 +1707,12 @@ function App() {
   if (view === "storefront") {
     return (
       <Storefront
-        products={products.filter((product) => product.status === "Active")}
+        products={products.filter((product) => product.status === "Active" && !requiresSafetyReview(product))}
         initialMode={getStorefrontModeFromHash()}
         stores={stores}
-        orders={orders}
+        catalogAvailable={catalogAvailable}
         mediaAssets={mediaAssets}
         onBackToAdmin={() => {
-          setIsAdminAuthed(loadAdminSession());
           window.location.hash = "#dashboard";
           setView("admin");
         }}
@@ -1876,34 +1895,11 @@ function App() {
                 <p>Medusa backend</p>
                 <h2>{medusaStatus}</h2>
               </div>
-              <label>
-                <span>Backend URL</span>
-                <input
-                  value={medusaConnection.baseUrl}
-                  onChange={(event) => setMedusaConnection((current) => ({ ...current, baseUrl: event.target.value }))}
-                />
-              </label>
-              <label>
-                <span>Admin API key</span>
-                <input
-                  value={medusaConnection.apiKey}
-                  onChange={(event) => setMedusaConnection((current) => ({ ...current, apiKey: event.target.value }))}
-                  placeholder="Optional until backend is running"
-                />
-              </label>
-              <button type="button" onClick={testBackend}>
-                Test
-              </button>
-              <button 
-                type="button" 
-                onClick={() => {
-                  setMedusaConnection({ baseUrl: "http://localhost:4000/api/mock-medusa", apiKey: "mock_key" });
-                  setNotice("Auto-configured URL to local simulated Medusa backend.");
-                }}
-                style={{ background: "#374151", color: "#ffffff", border: "1px solid #4b5563" }}
-              >
-                Connect to Simulator
-              </button>
+              <div>
+                <p>Server-configured backend</p><span>{medusaConnection.baseUrl}</span>
+                <small>Configure private Medusa credentials in Settings.</small>
+              </div>
+              <button type="button" onClick={testBackend}>Test</button>
               <button className="primary" type="button" onClick={syncFromMedusa} disabled={isSyncingMedusa}>
                 {isSyncingMedusa ? "Syncing" : "Sync products"}
               </button>
@@ -2762,11 +2758,11 @@ function App() {
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
                     <label style={{ display: 'grid', gap: '6px' }}>
                       <span style={{ fontSize: '13px', fontWeight: 500, color: '#4b5563' }}>Admin Email</span>
-                      <input type="email" value={settingsAdminEmail} onChange={(e) => setSettingsAdminEmail(e.target.value)} placeholder="admin@products4thepeople.com" style={{ background: '#ffffff', border: '1px solid #dce3e7', borderRadius: '8px', padding: '10px', fontSize: '14px', width: '100%', outline: 'none' }} />
+                      <input type="email" value={settingsAdminEmail} readOnly placeholder="admin@products4thepeople.com" style={{ background: '#ffffff', border: '1px solid #dce3e7', borderRadius: '8px', padding: '10px', fontSize: '14px', width: '100%', outline: 'none' }} />
                     </label>
                     <label style={{ display: 'grid', gap: '6px' }}>
                       <span style={{ fontSize: '13px', fontWeight: 500, color: '#4b5563' }}>Admin Password</span>
-                      <input type="password" value={settingsAdminPassword} onChange={(e) => setSettingsAdminPassword(e.target.value)} placeholder="Set a strong password" style={{ background: '#ffffff', border: '1px solid #dce3e7', borderRadius: '8px', padding: '10px', fontSize: '14px', width: '100%', outline: 'none' }} />
+                      <input type="password" value="" readOnly placeholder="Rotate using hosting environment" style={{ background: '#ffffff', border: '1px solid #dce3e7', borderRadius: '8px', padding: '10px', fontSize: '14px', width: '100%', outline: 'none' }} />
                     </label>
                   </div>
                   <label style={{ display: 'grid', gap: '6px' }}>
@@ -3835,12 +3831,13 @@ function AdminLogin({
   onLogin,
   onStorefront,
 }: {
-  onLogin: (email: string, password: string) => boolean;
+  onLogin: (email: string, password: string) => Promise<boolean>;
   onStorefront: () => void;
 }) {
   const [email, setEmail] = React.useState(adminEmail);
   const [password, setPassword] = React.useState("");
   const [error, setError] = React.useState("");
+  const [busy,setBusy]=React.useState(false);
 
   return (
     <main className="auth-shell">
@@ -3855,10 +3852,13 @@ function AdminLogin({
 
         <form
           className="auth-form"
-          onSubmit={(event) => {
+          onSubmit={async (event) => {
             event.preventDefault();
-            if (onLogin(email, password)) return;
-            setError("Invalid admin email or password.");
+            if(busy) return;
+            setBusy(true);setError("");
+            try { await onLogin(email,password); setPassword(""); }
+            catch(err) { setError(err instanceof Error ? err.message : "Sign-in failed."); }
+            finally { setBusy(false); }
           }}
         >
           <label>
@@ -3870,9 +3870,9 @@ function AdminLogin({
             <input value={password} onChange={(event) => setPassword(event.target.value)} type="password" required />
           </label>
           {error && <div className="auth-error" role="alert">{error}</div>}
-          <button className="primary full" type="submit">
+          <button className="primary full" type="submit" disabled={busy}>
             <LogIn size={17} />
-            Sign in
+            {busy ? "Signing in…" : "Sign in"}
           </button>
         </form>
 
@@ -3881,7 +3881,7 @@ function AdminLogin({
             <ShoppingBag size={17} />
             View storefront
           </button>
-          <span>Set `VITE_ADMIN_EMAIL` and `VITE_ADMIN_PASSWORD` in `.env` before sharing this build.</span>
+          <span>Administrator credentials are configured securely on the server.</span>
         </div>
       </section>
     </main>
@@ -3916,7 +3916,7 @@ function AiStudioDialog({
     try {
       const adminHeaders = adminRequestHeaders();
       
-      const response = await fetch(apiUrl("/ai/generate"), {
+      const response = await apiRequest(apiUrl("/ai/generate"), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -4162,7 +4162,7 @@ function ProductDialog({
         rating: 5,
         date: today,
         text: "",
-        verified: true,
+        verified: false,
       },
     ]);
   };
@@ -4486,6 +4486,19 @@ function ProductDialog({
           </Field>
           <Field label="Content angle" wide>
             <textarea value={form.contentAngle} onChange={(event) => setField("contentAngle", event.target.value)} />
+          </Field>
+          {form.draftConceptImage && /^draft-concepts\/[a-z0-9-]+\.webp$/.test(form.draftConceptImage) && (
+            <Field label="Draft concept illustration (not a product photo)" wide>
+              <div style={{display:"flex",gap:16,alignItems:"center",flexWrap:"wrap"}}>
+                <img src={import.meta.env.BASE_URL + form.draftConceptImage} alt="AI concept illustration, not the verified product" style={{width:180,height:180,objectFit:"contain",borderRadius:8}} />
+                <p style={{maxWidth:520}}>AI concept illustration for private sourcing review only. This is not an actual SKU photograph. Confirm the supplier, shipping, cost and licensed photo before publishing.</p>
+              </div>
+            </Field>
+          )}
+          <Field label="Customer-facing description" wide>
+            <textarea value={form.customerDescription || ""} onChange={e=>setField("customerDescription",e.target.value)} placeholder="Factual features, uses, fit and what's included. Keep sourcing notes in internal fields."/>
+            <label style={{display:"flex",gap:8,alignItems:"center",fontSize:13}}><input type="checkbox" checked={Boolean(form.publicDetailsApproved)} onChange={e=>setField("publicDetailsApproved",e.target.checked)}/> I verified the actual item, public description, badges and FAQ claims.</label>
+            {!form.publicDetailsApproved && <small>Public pages use conservative product-specific text until verified.</small>}
           </Field>
           <Field label="Image URLs" wide>
             <textarea
@@ -4850,7 +4863,7 @@ function ProductDialog({
             <span>Customer reviews</span>
             <div className="product-review-editor">
               <div className="product-review-editor-header">
-                <p>{productReviews.length ? `${productReviews.length} custom reviews will show on the customer product page.` : "No custom reviews yet. The storefront will use generated niche reviews until you add one."}</p>
+                <p>{productReviews.length ? `${productReviews.length} custom reviews will show on the customer product page.` : "No reviews yet. Add only authentic customer feedback. Public purchase verification requires a separate server-side workflow."}</p>
                 <button type="button" onClick={addReview}>Add review</button>
               </div>
               {productReviews.length > 0 && (
@@ -5161,56 +5174,11 @@ type ProductReview = {
   verified: boolean;
 };
 
-function getDefaultReviews(product: Product): ProductReview[] {
-  const isBeauty = product.subdomain === "beauty" || product.subdomain === "glowtheory";
-  const isPets = product.subdomain === "pets" || product.subdomain === "wagwell";
-  const isHome = product.subdomain === "home" || product.subdomain === "nesttheory";
-  const isFitness = product.subdomain === "fitness" || product.subdomain === "recoverlab";
-  const isAuto = product.subdomain === "automotive" || product.subdomain === "drivecraft";
-
-  if (isBeauty) {
-    return [
-      { id: "rev_b1", author: "Sarah M.", rating: 5, date: "May 12, 2026", text: `Absolutely love this ${product.name}! It has become a key part of my daily self-care routine. The quality is top notch.`, verified: true },
-      { id: "rev_b2", author: "Jessica K.", rating: 5, date: "April 28, 2026", text: `Seen so much difference after using this. Shipping was super fast too. Highly recommend to anyone on the fence!`, verified: true },
-      { id: "rev_b3", author: "Elena R.", rating: 4, date: "April 15, 2026", text: `Works exactly as described. Very premium feel. It took a few days to arrive but the customer service was very helpful.`, verified: true },
-    ];
-  } else if (isPets) {
-    return [
-      { id: "rev_p1", author: "David T.", rating: 5, date: "May 20, 2026", text: `My dog is absolutely obsessed with this! Very durable and makes our routine so much easier.`, verified: true },
-      { id: "rev_p2", author: "Megan L.", rating: 5, date: "May 05, 2026", text: `Best purchase I've made for my pet this year. Highly recommended by Wagwell community for a reason.`, verified: true },
-      { id: "rev_p3", author: "Robert H.", rating: 4, date: "April 22, 2026", text: `Good quality construction and feels sturdy. My cat was a bit skeptical at first but now loves it.`, verified: true },
-    ];
-  } else if (isFitness) {
-    return [
-      { id: "rev_f1", author: "Marcus G.", rating: 5, date: "May 25, 2026", text: `Essential recovery gear! The ${product.name} has significantly cut down my soreness after heavy leg days.`, verified: true },
-      { id: "rev_f2", author: "Chloe S.", rating: 5, date: "May 14, 2026", text: `Professional grade results right from my living room. Fits perfectly in my gym bag.`, verified: true },
-      { id: "rev_f3", author: "Alex P.", rating: 4, date: "May 01, 2026", text: `Sturdy build and powerful performance. The battery life is amazing. A must-have for runners.`, verified: true },
-    ];
-  } else if (isHome) {
-    return [
-      { id: "rev_h1", author: "Linda W.", rating: 5, date: "May 18, 2026", text: `Makes organizing my space so satisfying! The design is clean, minimalist, and functions perfectly.`, verified: true },
-      { id: "rev_h2", author: "Daniel B.", rating: 5, date: "May 10, 2026", text: `Brings so much calm and order to the clutter. Will be buying a second set for the guest room!`, verified: true },
-      { id: "rev_h3", author: "Rachel S.", rating: 4, date: "April 30, 2026", text: `Very nice neutral aesthetic. Durable material. Helps keep everything neat and accessible.`, verified: true },
-    ];
-  } else if (isAuto) {
-    return [
-      { id: "rev_a1", author: "Jason C.", rating: 5, date: "May 22, 2026", text: `Incredible detailing results! My paint looks completely showroom ready. Extremely easy to use.`, verified: true },
-      { id: "rev_a2", author: "Brian F.", rating: 5, date: "May 11, 2026", text: `Enthusiast approved! Sturdy bottle, professional quality compound. Makes cleaning a breeze.`, verified: true },
-      { id: "rev_a3", author: "Tom E.", rating: 4, date: "May 03, 2026", text: `Leaves a brilliant shine and nice slick coating. Very satisfied with the DriveCraft collection.`, verified: true },
-    ];
-  }
-  return [
-    { id: "rev_g1", author: "Chris M.", rating: 5, date: "May 15, 2026", text: `Great product, high quality, and fast shipping. Fully satisfied.`, verified: true },
-    { id: "rev_g2", author: "Anna J.", rating: 5, date: "April 29, 2026", text: `Amazing value. Exactly what I was looking for.`, verified: true },
-    { id: "rev_g3", author: "John D.", rating: 4, date: "April 20, 2026", text: `Solid construction, works well. Recommended.`, verified: true },
-  ];
-}
-
 function Storefront({
   products: originalProducts,
   initialMode,
   stores,
-  orders,
+  catalogAvailable,
   mediaAssets,
   onBackToAdmin,
   onPlaceOrder,
@@ -5220,7 +5188,7 @@ function Storefront({
   products: Product[];
   initialMode: StorefrontMode;
   stores: Record<string, StorefrontNicheConfig>;
-  orders: Order[];
+  catalogAvailable: boolean;
   mediaAssets: MediaAsset[];
   onBackToAdmin: () => void;
   onPlaceOrder: (order: OrderDraft) => Promise<string>;
@@ -5228,6 +5196,21 @@ function Storefront({
   onCaptureAbandonedCart: (cart: Omit<AbandonedCart, "id" | "status" | "updatedAt">) => void;
 }) {
   const [activeNiche, setActiveNiche] = React.useState<StorefrontMode>(initialMode);
+  const [discoveryStatus, setDiscoveryStatus] = React.useState<{enabled:boolean;productIds:string[];checkoutAvailable:boolean;pricingPolicy:PricingPolicy|null;support?:{email:string;shippingPolicy:string;returnsPolicy:string}}>({enabled:false,productIds:[],checkoutAvailable:false,pricingPolicy:null});
+  React.useEffect(() => {
+    if (!catalogAvailable) {
+      setDiscoveryStatus({enabled:false,productIds:[],checkoutAvailable:false,pricingPolicy:null});
+      return;
+    }
+    const abort = new AbortController();
+    apiRequest(apiUrl("/discovery/status"), {signal:abort.signal}).then(r=>r.ok?r.json():null).then(data=>{
+      if (!abort.signal.aborted && data && Array.isArray(data.productIds)) {
+        setDiscoveryStatus({enabled:data.enabled === true,productIds:data.productIds,checkoutAvailable:data.checkoutAvailable === true,pricingPolicy:parsePricingPolicy(data.pricingPolicy),support: data.support && typeof data.support.email === "string" ? data.support : undefined});
+      }
+    }).catch(()=>{});
+    return ()=>abort.abort();
+  }, [catalogAvailable]);
+
   const [activeSubcategory, setActiveSubcategory] = React.useState("All");
   const [detailProductId, setDetailProductId] = React.useState(() => getProductIdFromHash());
 
@@ -5287,29 +5270,17 @@ function Storefront({
     });
   }, [activeVariants]);
 
-  const overriddenProducts = React.useMemo(() => {
-    return originalProducts.map(product => {
-      let retailMin = product.retailMin;
-      let name = product.name;
-      
-      Object.values(activeVariants).forEach(({ experiment, variant }) => {
-        if (experiment.test_type === "product_pricing" && experiment.target_id === product.id) {
-          const newPrice = Number(variant.changes.price || variant.changes.retailMin);
-          if (newPrice > 0) retailMin = newPrice;
-          if (variant.changes.name) name = variant.changes.name;
-        }
-      });
-      
-      return {
-        ...product,
-        retailMin,
-        name
-      };
-    });
-  }, [originalProducts, activeVariants]);
-
-  const products = overriddenProducts;
-  const [cart, setCart] = React.useState<Record<string, number>>({});
+  // Display authoritative catalog prices: pricing experiments require server-side rollout.
+  const products = originalProducts;
+  const cartStorageKey = "p4tp-session-cart-v1";
+  const [cart, setCart] = React.useState<Record<string, number>>(() => {
+    try { return parseCartStorage(JSON.parse(sessionStorage.getItem(cartStorageKey) || "{}")); }
+    catch { return {}; }
+  });
+  React.useEffect(() => {
+    try { sessionStorage.setItem(cartStorageKey, JSON.stringify(parseCartStorage(cart))); }
+    catch { /* storage may be blocked */ }
+  }, [cart]);
   const [productQuantities, setProductQuantities] = React.useState<Record<string, number>>({});
   const [email, setEmail] = React.useState("");
   const [customerName, setCustomerName] = React.useState("");
@@ -5323,28 +5294,19 @@ function Storefront({
   const [isEmailPopupOpen, setIsEmailPopupOpen] = React.useState(false);
 
   // Google Auth & Customer Portal States
-  const [currentUser, setCurrentUser] = React.useState<{ email: string; name: string; avatar?: string; isAdmin?: boolean } | null>(() => {
-    try {
-      const stored = localStorage.getItem("p4tp_customer");
-      return stored ? JSON.parse(stored) : null;
-    } catch {
-      return null;
-    }
-  });
+  const [currentUser, setCurrentUser] = React.useState<{ email: string; name: string; avatar?: string; isAdmin?: boolean } | null>(null);
   const [isAuthOpen, setIsAuthOpen] = React.useState(false);
-  const [authEmail, setAuthEmail] = React.useState("");
-  const [authPasswordInput, setAuthPasswordInput] = React.useState("");
-  const [authName, setAuthName] = React.useState("");
-  const [authError, setAuthError] = React.useState("");
-  const staticGoogleClientId = String(import.meta.env.VITE_GOOGLE_CLIENT_ID || (window as any).VITE_GOOGLE_CLIENT_ID || "");
-  const [runtimeGoogleClientId, setRuntimeGoogleClientId] = React.useState(staticGoogleClientId);
-  const [googleAuthStatus, setGoogleAuthStatus] = React.useState<"idle" | "loading" | "ready" | "inactive" | "error">(
-    staticGoogleClientId ? "idle" : "loading",
-  );
-  const [googleAuthMessage, setGoogleAuthMessage] = React.useState("");
+  React.useEffect(()=>{
+    let active=true;
+    readAdminSession().then(session=>{
+      if(active && session.authenticated) setCurrentUser({email:session.email,name:"Administrator",isAdmin:true});
+    });
+    return ()=>{active=false};
+  },[]);
   const [isPortalOpen, setIsPortalOpen] = React.useState(false);
   const [isTrackOrderOpen, setIsTrackOrderOpen] = React.useState(false);
-  const [trackOrderId, setTrackOrderId] = React.useState("");
+  const [trackOrderId, setTrackOrderId] = React.useState(initialTrackingLink.id);
+  const [trackToken,setTrackToken] = React.useState(initialTrackingLink.token);
   const [trackingOrderResult, setTrackingOrderResult] = React.useState<any | null>(null);
   const [trackingLoading, setTrackingLoading] = React.useState(false);
   const [customerOrders, setCustomerOrders] = React.useState<any[]>([]);
@@ -5372,6 +5334,35 @@ function Storefront({
 
   // Mobile Cart Drawer
   const [isCartDrawerOpen, setIsCartDrawerOpen] = React.useState(false);
+  const cartDrawerRef = React.useRef<HTMLElement | null>(null);
+  React.useEffect(() => {
+    if (!isCartDrawerOpen) return;
+    const drawer = cartDrawerRef.current;
+    if (!drawer) return;
+    const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const scrollOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    drawer.querySelector<HTMLButtonElement>('button[aria-label="Close cart"]')?.focus();
+    const handleKeyboard = (event: KeyboardEvent) => {
+      if (event.key === "Escape") { event.preventDefault(); setIsCartDrawerOpen(false); return; }
+      if (event.key !== "Tab") return;
+      const elements = [...drawer.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), a[href], select:not([disabled]), textarea:not([disabled]), [tabindex="0"]')]
+        .filter(element => element.getClientRects().length > 0);
+      const first = elements[0], last = elements[elements.length - 1];
+      if (!first || !last) return;
+      if (event.shiftKey && (document.activeElement === first || !drawer.contains(document.activeElement))) {
+        event.preventDefault(); last.focus();
+      } else if (!event.shiftKey && (document.activeElement === last || !drawer.contains(document.activeElement))) {
+        event.preventDefault(); first.focus();
+      }
+    };
+    document.addEventListener("keydown", handleKeyboard);
+    return () => {
+      document.removeEventListener("keydown", handleKeyboard);
+      document.body.style.overflow = scrollOverflow;
+      if (previouslyFocused?.isConnected) previouslyFocused.focus();
+    };
+  }, [isCartDrawerOpen]);
 
   // SEO Content Page States
   const [contentPage, setContentPage] = React.useState<"shop" | "blog" | "blog-detail" | "kb" | "kb-detail" | "category">("shop");
@@ -5416,53 +5407,14 @@ function Storefront({
     }
   };
 
-  // Reviews state and helpers for dynamic submission
-  const [customReviews, setCustomReviews] = React.useState<Record<string, ProductReview[]>>(() => {
-    try {
-      const stored = localStorage.getItem("p4tp_custom_reviews");
-      return stored ? JSON.parse(stored) : {};
-    } catch {
-      return {};
-    }
-  });
-
-  React.useEffect(() => {
-    localStorage.setItem("p4tp_custom_reviews", JSON.stringify(customReviews));
-  }, [customReviews]);
-
-  const getProductReviewsList = React.useCallback((product: Product) => {
-    const productReviews = product.reviews || [];
-    const defaults = productReviews.length > 0 ? productReviews : getDefaultReviews(product);
-    const customs = customReviews[product.id] || [];
-    return [...customs, ...defaults];
-  }, [customReviews]);
-
+  // Only catalog-supplied review records are shown, never synthetic or local drafts.
+  const getProductReviewsList = React.useCallback((product: Product) =>
+    (product.reviews || []).filter(review => review.author.trim() && review.text.trim() && Number.isInteger(review.rating) && review.rating >= 1 && review.rating <= 5)
+      .map(review => ({ ...review, verified: false })), []);
   const getProductAverageRating = React.useCallback((product: Product) => {
-    const list = getProductReviewsList(product);
-    if (list.length === 0) return 5.0;
-    const sum = list.reduce((acc, r) => acc + r.rating, 0);
-    return Math.round((sum / list.length) * 10) / 10;
+    const reviews = getProductReviewsList(product);
+    return reviews.length ? Math.round(reviews.reduce((sum, review) => sum + review.rating, 0) / reviews.length * 10) / 10 : 0;
   }, [getProductReviewsList]);
-
-  // Calculate dynamic sales count for best sellers
-  const getProductSalesCount = React.useCallback((productId: string) => {
-    let count = orders
-      ? orders
-          .flatMap(o => o.items || [])
-          .filter(i => i.productId === productId)
-          .reduce((sum, item) => sum + (item.quantity || 0), 0)
-      : 0;
-
-    if (count === 0) {
-      // Seed a realistic deterministic count based on product ID name hash
-      let hash = 0;
-      for (let i = 0; i < productId.length; i++) {
-        hash = productId.charCodeAt(i) + ((hash << 5) - hash);
-      }
-      count = Math.abs(hash % 38) + 4; // Between 4 and 41 sales
-    }
-    return count;
-  }, [orders]);
 
   const wheelSegments = [
     { label: "10% OFF", code: "WHEEL10" },
@@ -5580,6 +5532,13 @@ function Storefront({
     const syncStorefrontFromHash = () => {
       const hash = window.location.hash.replace("#", "");
 
+      if (hash === "checkout") {
+        setContentPage("shop");
+        setDetailProductId(null);
+        setIsCartDrawerOpen(true);
+        return;
+      }
+
       // Blog routes
       if (hash === "blog") {
         setContentPage("blog");
@@ -5644,93 +5603,10 @@ function Storefront({
     }
   }, [activeNiche, stores, currentUser, addToast]);
 
-  // Load customer profile, saved preferences, cart, and historical orders on sign-in
+  // Customer account/profile sync is disabled until verified customer authentication is implemented.
+  // Guest checkout, local wishlist, and tokenized shipment tracking are available without an account.
   React.useEffect(() => {
-    if (!currentUser) {
-      setCustomerOrders([]);
-      setPreferences({});
-      setSavedCartAvailable(null);
-      return;
-    }
-
-    const loadCustomerData = async () => {
-      try {
-        const adminHeaders = adminRequestHeaders();
-
-        // Pre-fill checkout form inputs with logged in profile credentials
-        setEmail(currentUser.email);
-        setCustomerName(currentUser.name);
-
-        // Fetch saved profile & cart from database
-        const profileRes = await fetch(apiUrl(`/customers/${encodeURIComponent(currentUser.email)}/profile`), { headers: adminHeaders });
-        if (profileRes.ok) {
-          const profile = await profileRes.json();
-          const profileIsAdmin = profile.role === "admin" || currentUser.email.toLowerCase() === adminEmail.toLowerCase();
-          if (profileIsAdmin !== Boolean(currentUser.isAdmin)) {
-            const nextUser = { ...currentUser, isAdmin: profileIsAdmin };
-            setCurrentUser(nextUser);
-            localStorage.setItem("p4tp_customer", JSON.stringify(nextUser));
-            if (profileIsAdmin) {
-              saveAdminSession(currentUser.email);
-            }
-          }
-          setPreferences(profile.preferences || {});
-          
-          const savedCart = profile.savedCart || {};
-          const savedItemCount = Object.keys(savedCart).length;
-          const currentItemCount = Object.keys(cart).length;
-          
-          if (savedItemCount > 0 && currentItemCount === 0) {
-            // Auto-restore saved cart if current cart is empty
-            setCart(savedCart);
-            addToast("Your saved cart has been automatically restored!", "success");
-          } else if (savedItemCount > 0 && JSON.stringify(savedCart) !== JSON.stringify(cart)) {
-            // Keep saved cart available for manual restore if current cart has elements
-            setSavedCartAvailable(savedCart);
-          }
-        }
-
-        // Fetch order history from database
-        const ordersRes = await fetch(apiUrl(`/orders/customer/${encodeURIComponent(currentUser.email)}`), { headers: adminHeaders });
-        if (ordersRes.ok) {
-          const data = await ordersRes.json();
-          setCustomerOrders(data.orders || []);
-        }
-      } catch (e) {
-        console.warn("Failed to load customer profile and order history:", e);
-      }
-    };
-
-    void loadCustomerData();
-  }, [currentUser]);
-
-  // Sync cart in background when cart is modified
-  React.useEffect(() => {
-    if (!currentUser || Object.keys(cart).length === 0) return;
-    
-    const syncCart = async () => {
-      try {
-        const adminHeaders = adminRequestHeaders({ "Content-Type": "application/json" });
-        await fetch(apiUrl(`/customers/${encodeURIComponent(currentUser.email)}/profile`), {
-          method: "POST",
-          headers: adminHeaders,
-          body: JSON.stringify({
-            name: currentUser.name,
-            preferences: preferences,
-            savedCart: cart
-          }),
-        });
-      } catch (e) {
-        console.warn("Failed to auto-sync cart updates to profile:", e);
-      }
-    };
-
-    const delaySync = setTimeout(syncCart, 1000); // debounce sync by 1s
-    return () => clearTimeout(delaySync);
-  }, [cart, currentUser, preferences]);
-
-  React.useEffect(() => {
-    if (localStorage.getItem(emailPopupDismissedKey) === "true") return;
+    if (!catalogAvailable || isCartDrawerOpen || selectedProduct || localStorage.getItem(emailPopupDismissedKey) === "true") return;
     const delayTimer = window.setTimeout(() => {
       setIsEmailPopupOpen(true);
     }, 15000);
@@ -5746,17 +5622,18 @@ function Storefront({
       window.clearTimeout(delayTimer);
       document.removeEventListener("mouseleave", handleMouseLeave);
     };
-  }, []);
+  }, [catalogAvailable, isCartDrawerOpen, selectedProduct]);
 
   const detailProduct = detailProductId ? publicProducts.find((product) => product.id === detailProductId) : null;
   const leadNiche = detailProduct?.subdomain || activeNiche;
   const leadStoreLabel = (stores[leadNiche] || stores.general).label;
 
   React.useEffect(() => {
+    if (contentPage !== "shop") return;
     const metadata = detailProduct ? getProductSeo(detailProduct) : getStorefrontSeo(config);
     document.title = metadata.title;
     setMetaDescription(metadata.description);
-  }, [config, detailProduct]);
+  }, [config, detailProduct, contentPage]);
 
   React.useEffect(() => {
     return () => {
@@ -5795,10 +5672,15 @@ function Storefront({
       setCheckoutStatus("confirming");
       try {
         const pendingOrder = readPendingCheckout();
-        const response = await fetch(apiUrl(`/checkout-session?session_id=${encodeURIComponent(sessionId)}`));
+        const response = await apiRequest(apiUrl(`/checkout-session?session_id=${encodeURIComponent(sessionId)}`));
         if (!response.ok) throw new Error("Could not verify Stripe payment status.");
-        const session = (await response.json()) as { paymentStatus?: Order["paymentStatus"]; customerEmail?: string };
+        const session = (await response.json()) as { paymentStatus?: Order["paymentStatus"]; customerEmail?: string; simulated?: boolean; testMode?: boolean };
 
+        if (session.simulated) {
+          setConfirmation("Simulation complete. No real order or payment was created.");
+          sessionStorage.removeItem(pendingCheckoutKey);
+          return;
+        }
         if (!pendingOrder) {
           setConfirmation(`Stripe checkout returned with payment status: ${normalizePaymentStatus(session.paymentStatus)}.`);
           return;
@@ -5811,7 +5693,7 @@ function Storefront({
           paymentStatus,
           stripeSessionId: sessionId,
         });
-        if (paymentStatus === "paid") {
+        if (paymentStatus === "paid" && !session.testMode) {
           trackMarketingEvent("purchase", {
             currency: "USD",
             transaction_id: orderId,
@@ -5819,7 +5701,7 @@ function Storefront({
           });
           triggerTrack("purchase", pendingOrder.total);
         }
-        localStorage.removeItem(pendingCheckoutKey);
+        sessionStorage.removeItem(pendingCheckoutKey);
         setCart({});
         setCustomerName("");
         setEmail("");
@@ -5850,12 +5732,11 @@ function Storefront({
     if (asset.placement !== "video_section" && asset.placement !== "listing") return false;
     if (asset.productId) {
       const product = publicProducts.find((item) => item.id === asset.productId);
-      return activeNiche === "general" || product?.subdomain === activeNiche;
+      return Boolean(product && (activeNiche === "general" || product.subdomain === activeNiche));
     }
     return asset.placement === "video_section" && activeNiche === "general";
   });
-  const ugcItems = actionVideoAssets.length > 0
-    ? actionVideoAssets.map((asset) => {
+  const ugcItems = actionVideoAssets.map((asset) => {
         const product = asset.productId ? publicProducts.find((item) => item.id === asset.productId) : null;
         return {
           id: asset.id,
@@ -5867,62 +5748,10 @@ function Storefront({
           product,
           tag: asset.tag || product?.niche || (asset.placement === "listing" ? "Product Demo" : "Testimonial"),
         };
-      })
-    : [
-        {
-          id: "ugc_1",
-          handle: "@glow_beauty_routine",
-          caption: "This LED neck lifter is now part of my morning routine.",
-          mediaUrl: "https://images.unsplash.com/photo-1522337360788-8b13dee7a37e?auto=format&fit=crop&w=400&q=80",
-          kind: "image" as const,
-          productName: "LED Neck Lift Massager",
-          product: null,
-          tag: "Beauty",
-        },
-        {
-          id: "ugc_2",
-          handle: "@pup_adventure_life",
-          caption: "The portable feeding bottle is a lifesaver for road trips.",
-          mediaUrl: "https://images.unsplash.com/photo-1548199973-03cce0bbc87b?auto=format&fit=crop&w=400&q=80",
-          kind: "image" as const,
-          productName: "Portable Pet Water Bottle",
-          product: null,
-          tag: "Pets",
-        },
-        {
-          id: "ugc_3",
-          handle: "@recover_athlete_lab",
-          caption: "Soreness gone in minutes with this massage roller.",
-          mediaUrl: "https://images.unsplash.com/photo-1517838277536-f5f99be501cd?auto=format&fit=crop&w=400&q=80",
-          kind: "image" as const,
-          productName: "Medusa Smart Massage Roller",
-          product: null,
-          tag: "Recovery",
-        },
-        {
-          id: "ugc_4",
-          handle: "@organized_home_nest",
-          caption: "Finally organized my kitchen drawers.",
-          mediaUrl: "https://images.unsplash.com/photo-1556911220-e15b29be8c8f?auto=format&fit=crop&w=400&q=80",
-          kind: "image" as const,
-          productName: "Drawer Organizer",
-          product: null,
-          tag: "Kitchen",
-        },
-        {
-          id: "ugc_5",
-          handle: "@detailing_car_craft",
-          caption: "Showroom finish using the microfiber spray wash.",
-          mediaUrl: "https://images.unsplash.com/photo-1507136566006-cfc505b114fc?auto=format&fit=crop&w=400&q=80",
-          kind: "image" as const,
-          productName: "Microfiber Detailing Spray Wash",
-          product: null,
-          tag: "Garage",
-        },
-      ];
+      });
   const cartItemsMapped = Object.entries(cart)
     .map(([cartKey, quantity]) => {
-      const [productId, variationsStr] = cartKey.split('|', 2);
+      const { productId, variationsStr } = splitCartKey(cartKey);
       const product = publicProducts.find((item) => item.id === productId);
       return product ? { product, quantity, cartKey, variationsStr } : null;
     });
@@ -5930,59 +5759,38 @@ function Storefront({
     .filter((item): item is NonNullable<typeof cartItemsMapped[number]> => {
       if (!item) return false;
       if (!canPreviewUnpublished && (!isProductPublished(item.product) || !isStorePublished(stores[item.product.subdomain]))) return false;
-      if (activeNiche !== "general" && item.product.subdomain !== activeNiche) return false;
       return true;
     });
-  const subtotal = cartItems.reduce((total, item) => total + item.product.retailMin * item.quantity, 0);
   const totalCartCount = cartItems.reduce((count, item) => count + item.quantity, 0);
 
-  let freeShippingLimit = 25;
-  Object.values(activeVariants).forEach(({ experiment, variant }) => {
-    if (experiment.test_type === "checkout_threshold") {
-      const threshold = Number(variant.changes.freeShippingThreshold || variant.changes.threshold);
-      if (threshold > 0) freeShippingLimit = threshold;
-    }
-  });
-
+  const checkoutReady = catalogAvailable && discoveryStatus.checkoutAvailable && discoveryStatus.pricingPolicy !== null;
   let discountPercent = 0;
   if (appliedCoupon === "WHEEL10" || appliedCoupon === "WELCOME10") discountPercent = 0.1;
   else if (appliedCoupon === "WHEEL15") discountPercent = 0.15;
   else if (appliedCoupon === "WHEEL20") discountPercent = 0.2;
 
-  const discountAmount = roundMoney(subtotal * discountPercent);
-  const discountedSubtotal = Math.max(0, subtotal - discountAmount);
+  const { subtotal, discountAmount, discountedSubtotal, shipping, tax, total } = cartEstimates(
+    cartItems.map(item => ({ price: item.product.retailMin, quantity: item.quantity })),
+    discountPercent, appliedCoupon === "FREESHIP", discoveryStatus.pricingPolicy
+  );
+  const checkoutStore = chooseCheckoutStorefront(activeNiche, cartItems.map(item => ({ subdomain: item.product.subdomain })));
+  const freeShippingLimit = discoveryStatus.pricingPolicy?.freeShippingThreshold ?? 0;
+  const remainingForFreeShipping = Math.max(0, freeShippingLimit - discountedSubtotal);
+  const shippingProgress = freeShippingLimit > 0 ? Math.min(100, Math.round((discountedSubtotal / freeShippingLimit) * 100)) : 100;
 
-  const shipping = (appliedCoupon === "FREESHIP" || subtotal >= freeShippingLimit || subtotal === 0) ? 0 : 7;
-  const tax = subtotal > 0 ? roundMoney(discountedSubtotal * 0.06) : 0;
-  const total = roundMoney(discountedSubtotal + shipping + tax);
+  const getCartLineLimit = (cartKey: string, product: Product, quantities = cart) => {
+    const otherOptionsQuantity = Object.entries(quantities).reduce((total, [key, count]) =>
+      key !== cartKey && splitCartKey(key).productId === product.id ? total + count : total, 0);
+    return cartQuantityLimit(product.inventory, otherOptionsQuantity);
+  };
 
-  React.useEffect(() => {
-    if (!isValidEmail(email) || cartItems.length === 0) return;
-
-    const signature = JSON.stringify({
-      email: email.trim().toLowerCase(),
-      items: cartItems.map((item) => [item.product.id, item.quantity]),
-      subtotal,
-    });
-    if (abandonedCartSignatureRef.current === signature) return;
-    abandonedCartSignatureRef.current = signature;
-
-    onCaptureAbandonedCart({
-      email,
-      name: customerName,
-      niche: leadNiche,
-      subtotal,
-      items: cartItems.map((item) => ({
-        productId: item.product.id,
-        name: item.product.name,
-        quantity: item.quantity,
-        price: item.product.retailMin,
-        variations: item.variationsStr,
-      })),
-    });
-  }, [cartItems, customerName, email, leadNiche, onCaptureAbandonedCart, subtotal]);
-
+  // Do not capture an abandoned-cart email without explicit marketing consent.
   const addToCart = (productId: string, quantity = 1, variations?: Record<string, string>) => {
+    if (!catalogAvailable) {
+      addToast("Catalog preview only. Checkout will return when the store is online.", "info");
+      return;
+    }
+
     let cartKey = productId;
     if (variations && Object.keys(variations).length > 0) {
       const varStr = Object.entries(variations)
@@ -5992,8 +5800,8 @@ function Storefront({
       cartKey = `${productId}|${varStr}`;
     }
     const product = publicProducts.find((item) => item.id === productId);
-    if (!product) {
-      addToast("That product is not published yet.", "error");
+    if (!product || product.inventory <= 0) {
+      addToast(product ? "This item is out of stock." : "That product is not published yet.", "error");
       return;
     }
     if (!canPreviewUnpublished && !isStorePublished(stores[product.subdomain])) {
@@ -6004,13 +5812,33 @@ function Storefront({
       addToast("That product is not published yet.", "error");
       return;
     }
-    setCart((current) => ({ ...current, [cartKey]: (current[cartKey] ?? 0) + Math.max(1, quantity) }));
+    if (!hasRequiredOptions(product.variations, variations)) {
+      openProduct(product);
+      addToast("Choose your product options first.", "info");
+      return;
+    }
+    const added = Math.min(Math.max(1, Math.floor(quantity)), Math.max(0, getCartLineLimit(cartKey, product) - (cart[cartKey] || 0)));
+    if (!Number.isSafeInteger(added) || added < 1) {
+      addToast("The available quantity is already in your cart.", "info");
+      return;
+    }
+    if (!(cartKey in cart) && Object.keys(cart).length >= 50) {
+      addToast("Your cart has reached its item limit.", "info");
+      return;
+    }
+    setCart((current) => ({
+      ...current,
+      [cartKey]: Math.min(getCartLineLimit(cartKey, product, current), (current[cartKey] || 0) + added)
+    }));
+    setSelectedProduct(null);
+    setIsEmailPopupOpen(false);
+    setConfirmation("");
     if (product) {
       trackMarketingEvent("add_to_cart", {
         content_ids: [product.id],
         content_name: product.name,
         currency: "USD",
-        value: product.retailMin * Math.max(1, quantity),
+        value: product.retailMin * added,
       });
       addToast(`${product.name} added to cart`, "success");
       triggerTrack("add_to_cart");
@@ -6047,10 +5875,14 @@ function Storefront({
   };
 
   const setQuantity = (cartKey: string, quantity: number) => {
+    if (!Number.isFinite(quantity)) return;
+    const product = publicProducts.find(item => item.id === splitCartKey(cartKey).productId);
+    const limit = product ? getCartLineLimit(cartKey, product) : 0;
     setCart((current) => {
       const next = { ...current };
-      if (quantity <= 0) delete next[cartKey];
-      else next[cartKey] = quantity;
+      const safeQuantity = Math.min(limit, Math.max(0, Math.floor(quantity)));
+      if (safeQuantity <= 0) delete next[cartKey];
+      else next[cartKey] = safeQuantity;
       return next;
     });
   };
@@ -6089,202 +5921,19 @@ function Storefront({
     localStorage.setItem(emailPopupDismissedKey, "true");
   };
 
-  // Google Identity Services & Mock Authentication Helpers
-  React.useEffect(() => {
-    if (!isAuthOpen) return;
-    let isMounted = true;
-
-    async function loadPublicAuthConfig() {
-      if (staticGoogleClientId) {
-        setRuntimeGoogleClientId(staticGoogleClientId);
-        return;
-      }
-
-      setGoogleAuthStatus("loading");
-      try {
-        let config: any = null;
-        const publicResponse = await fetch(apiUrl("/public-config"));
-        if (publicResponse.ok) {
-          config = await publicResponse.json();
-        } else if (publicResponse.status === 404) {
-          const settingsResponse = await fetch(apiUrl("/settings/config"), { headers: adminRequestHeaders() });
-          if (!settingsResponse.ok) throw new Error(`Google OAuth config unavailable (${settingsResponse.status})`);
-          config = await settingsResponse.json();
-        } else {
-          throw new Error(`Google OAuth config unavailable (${publicResponse.status})`);
-        }
-        if (!isMounted) return;
-
-        const clientId = String(config.googleClientId || "").trim();
-        setRuntimeGoogleClientId(clientId);
-        if (!clientId) {
-          setGoogleAuthStatus("inactive");
-          setGoogleAuthMessage("Live Google OAuth is inactive. Use email and password sign-in below.");
-        }
-      } catch (error) {
-        if (!isMounted) return;
-        setRuntimeGoogleClientId("");
-        setGoogleAuthStatus("error");
-        setGoogleAuthMessage(error instanceof Error ? error.message : "Google OAuth config could not be loaded.");
-      }
-    }
-
-    void loadPublicAuthConfig();
-    return () => {
-      isMounted = false;
-    };
-  }, [isAuthOpen, staticGoogleClientId]);
-
-  React.useEffect(() => {
-    const clientId = runtimeGoogleClientId.trim();
-    if (!isAuthOpen || !clientId) return;
-
-    setGoogleAuthStatus("loading");
-    setGoogleAuthMessage("");
-
-    const renderGoogleButton = () => {
-      const google = (window as any).google;
-      const buttonTarget = document.getElementById("google-signin-btn");
-      if (!google || !buttonTarget) return;
-
-      try {
-        buttonTarget.innerHTML = "";
-        google.accounts.id.initialize({
-          client_id: clientId,
-          callback: handleGoogleCredentialResponse,
-        });
-        google.accounts.id.renderButton(
-          buttonTarget,
-          { theme: "outline", size: "large", width: buttonTarget.offsetWidth || 320 }
-        );
-        setGoogleAuthStatus("ready");
-      } catch (error) {
-        setGoogleAuthStatus("error");
-        setGoogleAuthMessage(
-          error instanceof Error
-            ? error.message
-            : "Google sign-in could not initialize. Check the OAuth client origin in Google Cloud.",
-        );
-      }
-    };
-
-    if ((window as any).google?.accounts?.id) {
-      renderGoogleButton();
-      return;
-    }
-
-    const script = document.createElement("script");
-    script.id = "google-identity-services";
-    script.src = "https://accounts.google.com/gsi/client";
-    script.async = true;
-    script.defer = true;
-    document.body.appendChild(script);
-
-    script.onload = renderGoogleButton;
-    script.onerror = () => {
-      setGoogleAuthStatus("error");
-      setGoogleAuthMessage("Google sign-in script could not load. Check browser blockers and network access.");
-    };
-
-    return () => {
-      script.onload = null;
-      script.onerror = null;
-    };
-  }, [isAuthOpen, runtimeGoogleClientId]);
-
-  const syncProfileToBackend = async (email: string, name: string, preferences: any, savedCart: any) => {
+  const syncProfileToBackend = async (_email:string, _name:string, _preferences:any, _savedCart:any) => {
+    // No profile persistence without verified customer identities.
+    return;
+  };
+  const handleSignOut = async () => {
     try {
-      const adminHeaders = adminRequestHeaders({ "Content-Type": "application/json" });
-      await fetch(apiUrl(`/customers/${encodeURIComponent(email)}/profile`), {
-        method: "POST",
-        headers: adminHeaders,
-        body: JSON.stringify({ name, preferences, savedCart }),
-      });
-    } catch (e) {
-      console.warn("Failed to sync profile to backend:", e);
+      await revokeAdminSession();
+      setCurrentUser(null);
+      setIsPortalOpen(false);
+      addToast("Signed out.","info");
+    } catch(err) {
+      addToast(err instanceof Error ? err.message : "Unable to sign out.","error");
     }
-  };
-
-  const handleGoogleCredentialResponse = (response: any) => {
-    try {
-      const base64Url = response.credential.split('.')[1];
-      const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
-      const payload = JSON.parse(window.atob(base64));
-      
-      const user = {
-        email: payload.email,
-        name: payload.name || payload.given_name || "Customer",
-        avatar: payload.picture,
-        isAdmin: payload.email.toLowerCase() === adminEmail.toLowerCase(),
-      };
-
-      setCurrentUser(user);
-      localStorage.setItem("p4tp_customer", JSON.stringify(user));
-      setIsAuthOpen(false);
-      addToast(`Signed in as ${user.name} via Google`, "success");
-
-      if (user.isAdmin) {
-        saveAdminSession(user.email);
-        addToast(`Admin authentication active! Welcome back.`, "success");
-      }
-    } catch (e) {
-      console.error("Failed to parse Google credentials:", e);
-    }
-  };
-
-  const handleEmailPasswordLogin = (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const cleanEmail = authEmail.trim().toLowerCase();
-    const cleanName = authName.trim() || cleanEmail.split("@")[0] || "Customer";
-    const isPrimaryAdmin = cleanEmail === adminEmail.toLowerCase();
-
-    if (!isValidEmail(cleanEmail)) {
-      setAuthError("Enter a valid email address.");
-      return;
-    }
-
-    if (!authPasswordInput.trim()) {
-      setAuthError("Enter your password.");
-      return;
-    }
-
-    if (isPrimaryAdmin && authPasswordInput !== adminPassword) {
-      setAuthError("Admin password does not match the configured admin credentials.");
-      return;
-    }
-
-    const user = {
-      email: cleanEmail,
-      name: cleanName,
-      avatar: "", // empty will fall back to SVG initials
-      isAdmin: isPrimaryAdmin,
-    };
-
-    setCurrentUser(user);
-    localStorage.setItem("p4tp_customer", JSON.stringify(user));
-    setIsAuthOpen(false);
-    setAuthEmail("");
-    setAuthPasswordInput("");
-    setAuthName("");
-    setAuthError("");
-    
-    // If logging in as admin, also sync admin authed session!
-    if (user.isAdmin) {
-      saveAdminSession(cleanEmail);
-      setConfirmation(`Admin authentication active! Welcome back.`);
-    } else {
-      addToast(`Signed in as ${cleanName}`, "success");
-    }
-  };
-
-  const handleSignOut = () => {
-    clearUnifiedAuthSession();
-    setCurrentUser(null);
-    setCart({});
-    setEmail("");
-    setCustomerName("");
-    setIsPortalOpen(false);
-    addToast("Signed out successfully.", "info");
   };
 
   const handleSavePreferences = async (addressInput: string, phoneInput: string, notifyVal: boolean) => {
@@ -6294,7 +5943,7 @@ function Storefront({
     setPreferences(updatedPref);
     
     await syncProfileToBackend(currentUser.email, currentUser.name, updatedPref, cart);
-    addToast("Saved account preferences successfully!", "success");
+    addToast("Preferences updated only for this session.", "info");
   };
 
   const handleTrackOrder = async (e: React.FormEvent) => {
@@ -6303,7 +5952,7 @@ function Storefront({
     setTrackingLoading(true);
     setTrackingOrderResult(null);
     try {
-      const response = await fetch(apiUrl(`/orders/${encodeURIComponent(trackOrderId.trim())}`), { headers: adminRequestHeaders() });
+      const response = await apiRequest(apiUrl(`/orders/${encodeURIComponent(trackOrderId.trim())}`),{headers:{"X-Order-Tracking-Token":trackToken.trim()}});
       if (!response.ok) {
         throw new Error("Order not found. Please double-check your code.");
       }
@@ -6317,8 +5966,7 @@ function Storefront({
   };
 
   React.useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const linkedOrderId = params.get("track_order")?.trim();
+    const linkedOrderId = initialTrackingLink.id.trim();
     if (!linkedOrderId) return;
 
     let isMounted = true;
@@ -6326,7 +5974,7 @@ function Storefront({
     setIsTrackOrderOpen(true);
     setTrackingLoading(true);
     setTrackingOrderResult(null);
-    fetch(apiUrl(`/orders/${encodeURIComponent(linkedOrderId)}`), { headers: adminRequestHeaders() })
+    apiRequest(apiUrl(`/orders/${encodeURIComponent(linkedOrderId)}`),{headers:{"X-Order-Tracking-Token":initialTrackingLink.token}})
       .then((response) => {
         if (!response.ok) {
           throw new Error("Order not found. Please double-check your code.");
@@ -6350,7 +5998,7 @@ function Storefront({
 
   const submitOrder = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (cartItems.length === 0) return;
+    if (!checkoutReady || checkoutStatus !== "idle" || cartItems.length === 0) return;
 
     const orderDraft: OrderDraft = {
       customerName,
@@ -6372,15 +6020,6 @@ function Storefront({
       })),
     };
 
-    onCaptureLead({
-      email,
-      name: customerName,
-      source: "checkout",
-      niche: leadNiche,
-      storeLabel: leadStoreLabel,
-      phone: preferences.phone,
-      wantsSms: Boolean(preferences.notifyShipping),
-    });
     trackMarketingEvent("begin_checkout", {
       currency: "USD",
       value: total,
@@ -6390,7 +6029,7 @@ function Storefront({
     setCheckoutStatus("redirecting");
     setConfirmation("");
     try {
-      const response = await fetch(apiUrl("/create-checkout-session"), {
+      const response = await apiRequest(apiUrl("/create-checkout-session"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -6398,15 +6037,14 @@ function Storefront({
           email,
           items: orderDraft.items,
           totals: { subtotal, shipping, tax, total },
-          storefront: activeNiche,
+          storefront: checkoutStore,
           discountCode: appliedCoupon,
-          shippingThreshold: freeShippingLimit,
         }),
       });
       const session = (await response.json()) as { url?: string; error?: string };
       if (!response.ok || !session.url) throw new Error(session.error || "Stripe checkout is unavailable.");
 
-      localStorage.setItem(pendingCheckoutKey, JSON.stringify(orderDraft));
+      sessionStorage.setItem(pendingCheckoutKey, JSON.stringify(orderDraft));
       window.location.assign(session.url);
     } catch (error) {
       setCheckoutStatus("idle");
@@ -6471,8 +6109,12 @@ function Storefront({
           <Search size={15} />
           <input
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              if (detailProductId || contentPage !== "shop") window.location.hash = `#${getHashFromMode(activeNiche, stores)}`;
+            }}
             placeholder="Search products..."
+            aria-label="Search products"
             type="search"
           />
           {searchQuery && (
@@ -6485,7 +6127,7 @@ function Storefront({
           <button type="button" onClick={() => switchStorefront(activeNiche)}>
             Shop
           </button>
-          <a href="#checkout">Checkout</a>
+          <button type="button" onClick={() => setIsCartDrawerOpen(true)} aria-haspopup="dialog" aria-label={`Open cart, ${totalCartCount} ${totalCartCount === 1 ? "item" : "items"}`}><ShoppingCart size={17} aria-hidden="true" /> Cart <span className={cartBounce ? "cart-badge-bounce" : undefined}>({totalCartCount})</span></button>
           
           <details className="more-shops" open={isMoreOpen} onToggle={(e) => setIsMoreOpen(e.currentTarget.open)}>
             <summary>More</summary>
@@ -6516,7 +6158,7 @@ function Storefront({
                   style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#176c61', fontWeight: 600 }}
                 >
                   <LogIn size={13} />
-                  <span>Sign In</span>
+                  <span>Account / guest checkout</span>
                 </button>
               )}
               <button type="button" onClick={() => { setIsTrackOrderOpen(true); setIsMoreOpen(false); }}>
@@ -6560,20 +6202,11 @@ function Storefront({
             </div>
           </details>
 
-          <button
-            className="cart-toggle-btn"
-            type="button"
-            onClick={() => setIsCartDrawerOpen(true)}
-            aria-label="Open cart"
-          >
-            <ShoppingCart size={20} />
-            {totalCartCount > 0 && (
-              <span className={`cart-count-badge${cartBounce ? " cart-badge-bounce" : ""}`}>{totalCartCount}</span>
-            )}
-          </button>
+
         </nav>
       </header>
 
+      {!catalogAvailable && <div className="store-notice" role="status">Catalog preview only. Live prices and availability cannot be confirmed; checkout is temporarily unavailable. <button type="button" onClick={() => window.location.reload()}>Try again</button></div>}
       <section className="store-hero">
         <div>
           <p>{config.eyebrow}</p>
@@ -6595,8 +6228,8 @@ function Storefront({
               </button>
             )}
           </div>
-          <small style={{ display: 'block', marginTop: '10px', opacity: 0.8 }}>{config.proof}</small>
-          <span style={{ display: 'inline-block', marginTop: '4px', fontWeight: 600, color: 'var(--store-accent)' }}>{config.offer}</span>
+          <small style={{ display: 'block', marginTop: '10px', opacity: 0.8 }}>Explore products by category and compare current features and pricing.</small>
+          <span style={{ display: 'inline-block', marginTop: '4px', fontWeight: 600, color: 'var(--store-accent)' }}>Review product details before ordering.</span>
         </div>
       </section>
 
@@ -6605,37 +6238,37 @@ function Storefront({
         <div className="trust-item">
           <ShieldCheck size={24} />
           <div className="trust-text">
-            <strong>Secure Checkout</strong>
-            <span>SSL encrypted payments</span>
+            <strong>{discoveryStatus.checkoutAvailable ? "Checkout" : "Catalog browsing"}</strong>
+            <span>{discoveryStatus.checkoutAvailable ? "Review final total with the payment provider" : "Checkout is not currently available"}</span>
           </div>
         </div>
         <div className="trust-item">
           <RotateCcw size={24} />
           <div className="trust-text">
-            <strong>30-Day Guarantee</strong>
-            <span>100% money back refund</span>
+            <strong>Returns</strong>
+            <span>Confirm return terms before purchase</span>
           </div>
         </div>
         <div className="trust-item">
           <Truck size={24} />
           <div className="trust-text">
-            <strong>Fast Shipping</strong>
-            <span>Free delivery over $25</span>
+            <strong>Shipping</strong>
+            <span>Review delivery cost and timing</span>
           </div>
         </div>
         <div className="trust-item">
           <MessageSquare size={24} />
           <div className="trust-text">
-            <strong>Responsive Support</strong>
-            <span>24/7 dedicated help desk</span>
+            <strong>Help Center</strong>
+            <span>Order and product questions</span>
           </div>
         </div>
       </section>
 
       <section className="email-capture-band" aria-label="Email offers">
         <div>
-          <p>Test offer list</p>
-          <h2>Get early discounts before the next product drop.</h2>
+          <p>Store updates</p>
+          <h2>Get product and collection updates.</h2>
         </div>
         <form onSubmit={(event) => submitLead(event, "inline")}>
           <input
@@ -6661,7 +6294,8 @@ function Storefront({
         </form>
       </section>
 
-      {confirmation && <div className="store-notice">{confirmation}</div>}
+
+      {confirmation && <div className="store-notice" role="status">{confirmation}</div>}
 
       {contentPage !== "shop" && (
         <section style={{ padding: '40px 20px', maxWidth: '900px', margin: '0 auto' }}>
@@ -6748,6 +6382,15 @@ function Storefront({
                   />
                 </div>
               </div>
+              <section style={{display:"grid",gap:12,margin:"0 0 24px"}}>
+                <article className="help-support-card">
+                  <h2>Contact support</h2>
+                  {discoveryStatus.support?.email ? <p><a href={`mailto:${discoveryStatus.support.email}`}>{discoveryStatus.support.email}</a></p> : <p>The store owner is confirming the support address before accepting paid orders.</p>}
+                </article>
+                <article className="help-support-card"><h2>Delivery information</h2><p style={{whiteSpace:"pre-wrap"}}>{discoveryStatus.support?.shippingPolicy || "Delivery terms are being confirmed. Review the published terms before ordering."}</p></article>
+                <article className="help-support-card"><h2>Return information</h2><p style={{whiteSpace:"pre-wrap"}}>{discoveryStatus.support?.returnsPolicy || "Return terms are being confirmed. Review the published terms before ordering."}</p></article>
+                <article className="help-support-card"><h2>Track an order</h2><p>Use the secure tracking link sent with your confirmation email.</p><button type="button" onClick={()=>setIsTrackOrderOpen(true)}>Track shipment</button></article>
+              </section>
               {kbArticles.length === 0 ? (
                 <p style={{ textAlign: 'center', color: '#94a3b8', padding: '40px' }}>No knowledge base entries yet.</p>
               ) : (
@@ -6841,11 +6484,11 @@ function Storefront({
                       <ProductListingMediaPreview product={product} mediaAssets={mediaAssets} onClick={() => openProduct(product)} />
                       <div className="shop-card-body">
                         <span>{product.niche}</span>
-                        <h3><button type="button" onClick={() => openProduct(product)}>{product.name}</button></h3>
+                        <h3>{discoveryStatus.productIds.includes(product.id) ? <a href={`/products/${encodeURIComponent(product.id)}`}>{product.name}</a> : <button type="button" onClick={() => openProduct(product)}>{product.name}</button>}</h3>
                         <FormattedProductCopy product={product} variant="card" />
                         <div className="shop-price">
                           <strong>{money(product.retailMin)}</strong>
-                          <small>{product.inventory} in stock</small>
+                          <small>{product.inventory > 0 ? `${product.inventory} in stock` : "Out of stock"}</small>
                         </div>
                         <div className="shop-actions">
                           <button type="button" onClick={() => setSelectedProduct(product)}>Quick view</button>
@@ -6875,7 +6518,7 @@ function Storefront({
           {activeNiche === "general" && activeSubcategory === "All" && !searchQuery && (
             <section className="category-section" aria-label="Shop by category">
               <h2>Shop By Category</h2>
-              <p className="subtitle">Curated collections vetted for quality and value</p>
+              <p className="subtitle">Discover collections for your everyday needs</p>
               <div className="category-grid">
                 {[
                   { key: "beauty", image: "https://images.unsplash.com/photo-1596462502278-27bfdc403348?auto=format&fit=crop&w=600&q=80", title: "Beauty & Self-Care" },
@@ -6890,7 +6533,7 @@ function Storefront({
                     if (!store) return null;
                     return (
                       <button className="category-card" key={card.key} onClick={() => switchStorefront(card.key)} type="button">
-                        <img src={card.image} alt={store.label} />
+                        <img src={card.image} alt={store.label} loading="lazy" decoding="async" />
                         <div className="category-card-overlay">
                           <span>{store.label}</span>
                           <h3>{card.title}</h3>
@@ -6904,22 +6547,22 @@ function Storefront({
 
           {/* Best Sellers Section */}
           {activeSubcategory === "All" && !searchQuery && storefrontProducts.length > 0 && (
-            <section className="category-section" aria-label="Trending best sellers" style={{ borderTop: '1px solid var(--store-border, #e5eaee)', paddingTop: '40px' }}>
-              <h2>Trending Best Sellers</h2>
-              <p className="subtitle">Our most popular, customer-favorite products</p>
+            <section className="category-section" aria-label="Featured products" style={{ borderTop: '1px solid var(--store-border, #e5eaee)', paddingTop: '40px' }}>
+              <h2>Featured Products</h2>
+              <p className="subtitle">Explore a selection from our catalog.</p>
               <div className="shop-grid">
                 {storefrontProducts
                   .slice()
                   .sort((a, b) => {
                     if (a.priority === 1 && b.priority !== 1) return -1;
                     if (b.priority === 1 && a.priority !== 1) return 1;
-                    return getProductSalesCount(b.id) - getProductSalesCount(a.id);
+                    return a.priority - b.priority || a.name.localeCompare(b.name);
                   })
                   .slice(0, 4)
                   .map((product) => (
                     <article className="shop-card" key={`best-${product.id}`} style={{ position: 'relative' }}>
                       <span className="card-badge badge-best-seller">
-                        🔥 {getProductSalesCount(product.id)} Sold
+                        Featured
                       </span>
                       <ProductListingMediaPreview product={product} mediaAssets={mediaAssets} onClick={() => openProduct(product)} />
                       <button
@@ -6933,14 +6576,12 @@ function Storefront({
                       <div className="shop-card-body">
                         <span>{product.niche}</span>
                         <h3>
-                          <button type="button" onClick={() => openProduct(product)}>
-                            {product.name}
-                          </button>
+                          {discoveryStatus.productIds.includes(product.id) ? <a href={`/products/${encodeURIComponent(product.id)}`}>{product.name}</a> : <button type="button" onClick={() => openProduct(product)}>{product.name}</button>}
                         </h3>
                         <FormattedProductCopy product={product} variant="card" />
                         <div className="shop-price">
                           <strong>{money(product.retailMin)}</strong>
-                          <small>{product.inventory} in stock</small>
+                          <small>{product.inventory > 0 ? `${product.inventory} in stock` : "Out of stock"}</small>
                         </div>
                         <div className="shop-actions">
                           <button type="button" onClick={() => setSelectedProduct(product)}>
@@ -6966,12 +6607,12 @@ function Storefront({
             </section>
           )}
 
-          {/* UGC Video Simulator Carousel */}
-          {activeSubcategory === "All" && !searchQuery && (
+          {/* Published product video carousel */}
+          {activeSubcategory === "All" && !searchQuery && ugcItems.length > 0 && (
             <section className="ugc-section" aria-label="Customer product demonstrations">
               <div className="ugc-section-container">
                 <h2>See It In Action</h2>
-                <p className="subtitle">Real customers, real results. Tap to shop featured gear.</p>
+                <p className="subtitle">Explore product demonstrations and featured gear.</p>
                 <div className="ugc-carousel">
                   {actionVideoAssets.length > 0 && ugcItems.map((ugc) => {
                     const matchedProd = ugc.product || publicProducts.find(p => p.name.toLowerCase().includes(ugc.productName.toLowerCase()) || ugc.productName.toLowerCase().includes(p.name.toLowerCase()));
@@ -7006,76 +6647,6 @@ function Storefront({
                       </button>
                     );
                   })}
-                  {actionVideoAssets.length === 0 && [
-                    {
-                      id: "ugc_1",
-                      handle: "@glow_beauty_routine",
-                      caption: "Honestly this LED neck lifter is key to my morning routine! ✨",
-                      image: "https://images.unsplash.com/photo-1522337360788-8b13dee7a37e?auto=format&fit=crop&w=400&q=80",
-                      productName: "LED Neck Lift Massager",
-                      tag: "Beauty"
-                    },
-                    {
-                      id: "ugc_2",
-                      handle: "@pup_adventure_life",
-                      caption: "The portable feeding bottle is a lifesaver for roadtrips! 🐶🎒",
-                      image: "https://images.unsplash.com/photo-1548199973-03cce0bbc87b?auto=format&fit=crop&w=400&q=80",
-                      productName: "Portable Pet Water Bottle",
-                      tag: "Pets"
-                    },
-                    {
-                      id: "ugc_3",
-                      handle: "@recover_athlete_lab",
-                      caption: "Soreness gone in minutes. Highly recommend this massage roller! 🏋️‍♂️💪",
-                      image: "https://images.unsplash.com/photo-1517838277536-f5f99be501cd?auto=format&fit=crop&w=400&q=80",
-                      productName: "Medusa Smart Massage Roller",
-                      tag: "Recovery"
-                    },
-                    {
-                      id: "ugc_4",
-                      handle: "@organized_home_nest",
-                      caption: "Finally organized my kitchen drawers! So satisfying 🍳✨",
-                      image: "https://images.unsplash.com/photo-1556911220-e15b29be8c8f?auto=format&fit=crop&w=400&q=80",
-                      productName: "Drawer Organizer",
-                      tag: "Kitchen"
-                    },
-                    {
-                      id: "ugc_5",
-                      handle: "@detailing_car_craft",
-                      caption: "Showroom finish using the microfiber spray wash! 🧼🏎️",
-                      image: "https://images.unsplash.com/photo-1507136566006-cfc505b114fc?auto=format&fit=crop&w=400&q=80",
-                      productName: "Microfiber Detailing Spray Wash",
-                      tag: "Garage"
-                    }
-                  ].map((ugc) => {
-                    const matchedProd = publicProducts.find(p => p.name.toLowerCase().includes(ugc.productName.toLowerCase()) || ugc.productName.toLowerCase().includes(p.name.toLowerCase()));
-                    return (
-                      <button
-                        key={ugc.id}
-                        className="ugc-card"
-                        type="button"
-                        onClick={() => {
-                          if (matchedProd) {
-                            openProduct(matchedProd);
-                          } else {
-                            addToast(`Opening ${ugc.productName} catalog page`, "info");
-                          }
-                        }}
-                      >
-                        <span className="ugc-tag">{ugc.tag}</span>
-                        <img src={ugc.image} alt="" />
-                        <div className="ugc-play-overlay">
-                          <div className="ugc-play-btn">
-                            <Play size={18} fill="#11191d" style={{ marginLeft: '2px' }} />
-                          </div>
-                        </div>
-                        <div className="ugc-info">
-                          <span className="ugc-handle">{ugc.handle}</span>
-                          <span className="ugc-caption">{ugc.caption}</span>
-                        </div>
-                      </button>
-                    );
-                  })}
                 </div>
               </div>
             </section>
@@ -7084,9 +6655,9 @@ function Storefront({
           {/* Brand Mission Section */}
           {activeSubcategory === "All" && !searchQuery && (
             <section className="mission-section" aria-label="Our brand mission">
-              <h2>Vetted for Quality. Built for Living.</h2>
+              <h2>Useful finds for everyday living.</h2>
               <p>
-                At {config.label}, we believe in curation over clutter. We source, test, and vet every single product in our catalog to ensure it delivers on construction, durability, and practical utility. When you shop with us, you're shopping products that have been approved by experts and everyday families alike.
+                At {config.label}, we believe in curation over clutter. Explore our collections by category and check the product information to find a fit for your needs.
               </p>
             </section>
           )}
@@ -7128,42 +6699,13 @@ function Storefront({
             {visibleProducts.length === 0 ? (
               <div className="empty-store">
                 <Package size={36} />
-                <h3>{config.label} catalog is ready for products.</h3>
-                <p>Add active products to this niche in the admin catalog and they will appear here.</p>
+                <h3>{searchQuery || activeSubcategory !== "All" ? "No matching products" : "No products available yet"}</h3>
+                <p>{searchQuery || activeSubcategory !== "All" ? "Try another search or clear your filters." : "Check back later for new arrivals."}</p>
+                {(searchQuery || activeSubcategory !== "All") && <button type="button" className="primary" onClick={() => { setSearchQuery(""); setActiveSubcategory("All"); }}>Clear filters</button>}
               </div>
             ) : visibleProducts.map((product) => (
               <article className="shop-card" key={product.id}>
-                {(() => {
-                  if (product.inventory > 0 && product.inventory < 20) {
-                    return (
-                      <span className="card-badge badge-limited">
-                        ⚠️ Only {product.inventory} Left
-                      </span>
-                    );
-                  }
-                  if (product.priority === 1) {
-                    return (
-                      <span className="card-badge badge-best-seller">
-                        🔥 Best Seller
-                      </span>
-                    );
-                  }
-                  if (product.priority === 2 || getProductSalesCount(product.id) > 15) {
-                    return (
-                      <span className="card-badge badge-trending">
-                        ⚡ Trending
-                      </span>
-                    );
-                  }
-                  if (product.source === "medusa" || product.id.charCodeAt(product.id.length - 1) % 2 === 0) {
-                    return (
-                      <span className="card-badge badge-new">
-                        ✨ New
-                      </span>
-                    );
-                  }
-                  return null;
-                })()}
+                {product.priority === 1 && <span className="card-badge badge-best-seller">Featured</span>}
                 <ProductListingMediaPreview product={product} mediaAssets={mediaAssets} onClick={() => openProduct(product)} />
                 <button
                   className={`wishlist-btn${wishlist.includes(product.id) ? " wishlisted" : ""}`}
@@ -7176,14 +6718,12 @@ function Storefront({
                 <div className="shop-card-body">
                   <span>{product.niche}</span>
                   <h3>
-                    <button type="button" onClick={() => openProduct(product)}>
-                      {product.name}
-                    </button>
+                    {discoveryStatus.productIds.includes(product.id) ? <a href={`/products/${encodeURIComponent(product.id)}`}>{product.name}</a> : <button type="button" onClick={() => openProduct(product)}>{product.name}</button>}
                   </h3>
                 <FormattedProductCopy product={product} variant="card" />
                   <div className="shop-price">
                     <strong>{money(product.retailMin)}</strong>
-                    <small>{product.inventory} in stock</small>
+                    <small>{product.inventory > 0 ? `${product.inventory} in stock` : "Out of stock"}</small>
                   </div>
                   <div className="shop-actions">
                     <button type="button" onClick={() => setSelectedProduct(product)}>
@@ -7207,127 +6747,7 @@ function Storefront({
           </div>
         </div>
 
-        {window.location.hash === "#checkout" && (
-        <aside className="checkout-panel" id="checkout">
-          <div className="panel-header">
-            <div>
-              <p>Checkout</p>
-              <h2>Cart</h2>
-            </div>
-            <ShoppingCart size={22} />
-          </div>
 
-          <div className="cart-lines">
-            {cartItems.length === 0 ? (
-              <div className="checkout-empty">
-                <ShoppingBag size={28} />
-                <strong>Your cart is empty.</strong>
-                <span>Add a product to see checkout totals, free-shipping progress, and the Stripe handoff.</span>
-              </div>
-            ) : (
-              cartItems.map(({ product, quantity }) => (
-                <div className="cart-line" key={product.id}>
-                  <div>
-                    <strong>{product.name}</strong>
-                    <span>{money(product.retailMin)} each</span>
-                  </div>
-                  <input
-                    aria-label={`${product.name} quantity`}
-                    min="0"
-                    type="number"
-                    value={quantity}
-                    onChange={(event) => setQuantity(product.id, Number(event.target.value))}
-                  />
-                </div>
-              ))
-            )}
-          </div>
-
-          {cartItems.length > 0 && (
-            <>
-              <div className="coupon-input-wrap">
-                <input
-                  value={couponInput}
-                  onChange={(event) => {
-                    setCouponInput(event.target.value);
-                    setCouponError("");
-                  }}
-                  placeholder="Promo code"
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    const code = couponInput.trim().toUpperCase();
-                    if (["WHEEL10", "WELCOME10", "WHEEL15", "WHEEL20", "FREESHIP"].includes(code)) {
-                      setAppliedCoupon(code);
-                      setCouponInput("");
-                      addToast(`Coupon ${code} applied successfully!`, "success");
-                    } else {
-                      setCouponError("Invalid promo code.");
-                    }
-                  }}
-                >
-                  Apply
-                </button>
-              </div>
-              {couponError && <p className="auth-error" style={{ fontSize: '0.8rem', padding: '6px 8px', marginTop: '6px', marginBottom: '6px' }}>{couponError}</p>}
-              
-              {appliedCoupon && (
-                <div className="applied-coupon-badge" style={{ marginBottom: '12px' }}>
-                  <span>🏷️ <strong>{appliedCoupon}</strong> ({
-                    appliedCoupon === "FREESHIP" ? "Free Shipping" : 
-                    appliedCoupon === "WHEEL20" ? "20% OFF" :
-                    appliedCoupon === "WHEEL15" ? "15% OFF" : "10% OFF"
-                  })</span>
-                  <button type="button" onClick={() => {
-                    setAppliedCoupon(null);
-                    addToast("Coupon removed.", "info");
-                  }}>✕</button>
-                </div>
-              )}
-            </>
-          )}
-
-          <div className="totals">
-            <span>Subtotal <strong>{money(subtotal)}</strong></span>
-            {discountAmount > 0 && (
-              <span style={{ color: 'var(--store-accent, #176c61)' }}>
-                Discount ({discountPercent * 100}%) <strong>-{money(discountAmount)}</strong>
-              </span>
-            )}
-            <span>Shipping <strong>{shipping === 0 ? "Free" : money(shipping)}</strong></span>
-            <span>Estimated tax <strong>{money(tax)}</strong></span>
-            <span>Total <strong>{money(total)}</strong></span>
-          </div>
-          {cartItems.length > 0 && (
-            <div className="shipping-progress-container" style={{ margin: '12px 0 6px' }}>
-              <div className="shipping-progress-text">
-                {subtotal >= freeShippingLimit ? (
-                  <span>🎉 <strong>Free Shipping Unlocked!</strong></span>
-                ) : (
-                  <span>Add <strong>{money(freeShippingLimit - subtotal)}</strong> for free shipping</span>
-                )}
-                <span>{Math.min(100, Math.round((subtotal / freeShippingLimit) * 100))}%</span>
-              </div>
-              <div className="shipping-progress-bar-bg">
-                <div 
-                  className="shipping-progress-bar-fill" 
-                  style={{ width: `${Math.min(100, (subtotal / freeShippingLimit) * 100)}%` }} 
-                />
-              </div>
-            </div>
-          )}
-
-          <form className="checkout-form" onSubmit={submitOrder}>
-            <input value={customerName} onChange={(event) => setCustomerName(event.target.value)} placeholder="Full name" required />
-            <input value={email} onChange={(event) => setEmail(event.target.value)} placeholder="Email" type="email" required />
-            <p className="checkout-note">Shipping address and payment details are collected securely by Stripe.</p>
-            <button className="primary full" type="submit" disabled={cartItems.length === 0 || checkoutStatus !== "idle"}>
-              {checkoutStatus === "redirecting" ? "Opening secure checkout" : checkoutStatus === "confirming" ? "Confirming payment" : "Pay with Stripe"}
-            </button>
-          </form>
-        </aside>
-        )}
       </section>
       </>
       )}
@@ -7335,6 +6755,7 @@ function Storefront({
 
       {detailProduct && (
         <ProductDetailPage
+          key={detailProduct.id}
           product={detailProduct}
           products={products}
           mediaAssets={mediaAssets}
@@ -7347,26 +6768,20 @@ function Storefront({
           onQuantityChange={(quantity) =>
             setProductQuantities((current) => ({ ...current, [detailProduct.id]: quantity }))
           }
-          onAddToCart={(quantity) => {
-            addToCart(detailProduct.id, quantity);
+          onAddToCart={(quantity, variations) => {
+            addToCart(detailProduct.id, quantity, variations);
           }}
           isWishlisted={wishlist.includes(detailProduct.id)}
           onToggleWishlist={() => toggleWishlist(detailProduct.id)}
           getReviewsList={getProductReviewsList}
           getAverageRating={getProductAverageRating}
-          onAddReview={(productId, review) => {
-            setCustomReviews(current => ({
-              ...current,
-              [productId]: [review, ...(current[productId] || [])]
-            }));
-            addToast("Review submitted successfully! Thank you.", "success");
-          }}
         />
       )}
 
       {selectedProduct && (
         <ProductQuickView
           product={selectedProduct}
+          mediaAssets={mediaAssets}
           onClose={() => setSelectedProduct(null)}
           onViewDetails={() => openProduct(selectedProduct)}
           onAddToCart={() => {
@@ -7570,71 +6985,16 @@ function Storefront({
         </div>
       )}
 
-      {/* 1. Centered Customer Portal Authentication Modal */}
+      {/* Secure guest-first account navigation */}
       {isAuthOpen && (
-        <div className="modal-backdrop" role="presentation" onClick={() => setIsAuthOpen(false)}>
-          <div
-            className="auth-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="auth-modal-title"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <button className="auth-close-btn" type="button" onClick={() => setIsAuthOpen(false)} aria-label="Close authentication">
-              <X size={18} />
-            </button>
-            <div className="auth-header">
-              <div className="auth-logo" style={{ background: config.accent }}>
-                <User size={24} color="#fff" />
-              </div>
-              <h2 id="auth-modal-title">Customer Portal</h2>
-              <p>Sign in to sync your cart, view order history, and save shipping preferences.</p>
-            </div>
-
+        <div className="modal-backdrop" onClick={() => setIsAuthOpen(false)}>
+          <div className="auth-modal" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title" onClick={e=>e.stopPropagation()}>
+            <button className="auth-close-btn" type="button" onClick={() => setIsAuthOpen(false)} aria-label="Close account dialog"><X size={18}/></button>
+            <div className="auth-header"><h2 id="auth-modal-title">Shop as a guest</h2><p>Customer accounts are not yet available. You don't need to create an account to check out.</p></div>
             <div className="auth-body">
-              {/* Live Google Auth Button placeholder */}
-              <div className="live-google-section">
-                <div id="google-signin-btn" style={{ minHeight: '44px' }}></div>
-                {googleAuthStatus === "loading" && (
-                  <p className="auth-info-note">
-                    Loading Google sign-in...
-                  </p>
-                )}
-                {(googleAuthStatus === "inactive" || googleAuthStatus === "error") && (
-                  <p className="auth-info-note">
-                    {googleAuthMessage || "Live Google OAuth is inactive. Use email and password sign-in below."}
-                  </p>
-                )}
-              </div>
-
-              <div className="auth-divider">
-                <span>Email sign in</span>
-              </div>
-
-              <form
-                onSubmit={handleEmailPasswordLogin}
-                className="custom-login-form"
-              >
-                <div className="input-group">
-                  <label htmlFor="customName">Full Name</label>
-                  <input id="customName" name="customName" value={authName} onChange={(event) => setAuthName(event.target.value)} placeholder="e.g. Sarah Connor" />
-                </div>
-                <div className="input-group">
-                  <label htmlFor="customEmail">Email Address</label>
-                  <input id="customEmail" name="customEmail" type="email" value={authEmail} onChange={(event) => setAuthEmail(event.target.value)} placeholder="e.g. sarah@example.com" required />
-                </div>
-                <div className="input-group">
-                  <label htmlFor="customPassword">Password</label>
-                  <input id="customPassword" name="customPassword" type="password" value={authPasswordInput} onChange={(event) => setAuthPasswordInput(event.target.value)} placeholder="Enter your password" required />
-                </div>
-                {authError && <div className="auth-error" role="alert">{authError}</div>}
-                <p className="auth-info-note">
-                  Use your configured admin email and password for admin access. Customer accounts can sign in with email and password until Google OAuth is connected.
-                </p>
-                <button type="submit" className="primary full" style={{ minHeight: '44px' }}>
-                  Sign In
-                </button>
-              </form>
+              <button type="button" className="primary full" onClick={() => setIsAuthOpen(false)}>Continue shopping</button>
+              <button type="button" onClick={() => {setIsAuthOpen(false);setIsTrackOrderOpen(true)}}>Track my order</button>
+              <button type="button" onClick={() => {setIsAuthOpen(false);onBackToAdmin()}}>Administrator sign in</button>
             </div>
           </div>
         </div>
@@ -7794,7 +7154,7 @@ function Storefront({
                       if (!product) return null;
                       return (
                         <div key={productId} className="wishlist-item">
-                          <img src={getProductImages(product)[0]} alt="" />
+                          <ProductPhoto src={getProductImages(product, mediaAssets)[0]} alt={product.name} />
                           <div className="wishlist-item-info">
                             <strong>{product.name}</strong>
                             <span>{money(product.retailMin)}</span>
@@ -7849,7 +7209,7 @@ function Storefront({
             </button>
             <div className="tracker-header">
               <h2 id="tracker-modal-title">📦 Shipment Fulfillment Tracker</h2>
-              <p>Paste your Order Reference Code to inspect real-time shipping milestones.</p>
+              <p>Use the secure tracking link from your order confirmation, or enter the order code and access token.</p>
             </div>
 
             <div className="tracker-body">
@@ -7857,11 +7217,13 @@ function Storefront({
                 <input
                   value={trackOrderId}
                   onChange={(e) => setTrackOrderId(e.target.value)}
-                  placeholder="Paste your order code here (e.g. order_12345...)"
+                  aria-label="Order reference code"
+                  placeholder="Order reference code"
                   required
                 />
+                <input value={trackToken} onChange={e=>setTrackToken(e.target.value)} type="password" aria-label="Secure access token" placeholder="Access token from order email" autoComplete="off" />
                 <button type="submit" disabled={trackingLoading} style={{ background: config.accent }}>
-                  {trackingLoading ? "Searching..." : "🔍 Track Order"}
+                  {trackingLoading ? "Searching..." : "Track Order"}
                 </button>
               </form>
 
@@ -7913,11 +7275,11 @@ function Storefront({
                   {/* Shipment milestones timeline */}
                   <div className="timeline-container">
                     {[
-                      { key: "Placed", label: "Order Placed", desc: "Order draft captured successfully", icon: "✓" },
-                      { key: "Paid", label: "Payment Captured", desc: "Stripe transaction verified", icon: "$" },
-                      { key: "Fulfilled", label: "Fulfillment Verified", desc: "Items packed and ready at sorting facility", icon: "📦" },
-                      { key: "In Transit", label: "Shipped & In Transit", desc: "Package picked up by courier", icon: "🚚" },
-                      { key: "Delivered", label: "Delivered", desc: "Package left at delivery point", icon: "🏠" },
+                      { key: "Placed", label: "Order Placed", desc: "Order record received", icon: "✓" },
+                      { key: "Paid", label: "Payment Captured", desc: "Payment verified when confirmed", icon: "$" },
+                      { key: "Fulfilled", label: "Fulfillment Verified", desc: "Fulfillment milestone", icon: "📦" },
+                      { key: "In Transit", label: "Shipped & In Transit", desc: "Shipping milestone", icon: "🚚" },
+                      { key: "Delivered", label: "Delivered", desc: "Carrier reports delivery", icon: "🏠" },
                     ].map((step, idx) => {
                       const isComplete = (() => {
                         const status = trackingOrderResult.status;
@@ -7970,6 +7332,7 @@ function Storefront({
 
           <div className="footer-column">
             <h4>Quick Links</h4>
+            {discoveryStatus.enabled && <a href="/catalog">Browse product catalog</a>}
             <button type="button" onClick={() => {
               setSearchQuery("");
               window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -7981,10 +7344,10 @@ function Storefront({
 
           <div className="footer-column">
             <h4>Customer Care</h4>
-            <button type="button" onClick={() => setIsPortalOpen(true)}>
-              {currentUser ? "My Account & Wishlist" : "Customer Log In / Register"}
+            <button type="button" onClick={() => currentUser ? setIsPortalOpen(true) : setIsAuthOpen(true)}>
+              {currentUser ? "My Account & Wishlist" : "Guest checkout / account info"}
             </button>
-            <a href="#" onClick={(e) => { e.preventDefault(); addToast("Help Center stub: support@products4thepeople.com", "info"); }}>Support Email</a>
+            {discoveryStatus.support?.email ? <a href={`mailto:${discoveryStatus.support.email}`}>Support email</a> : <a href="#kb">Help and order support</a>}
           </div>
 
           <div className="footer-column">
@@ -8029,19 +7392,19 @@ function Storefront({
         <hr className="footer-divider" />
 
         <div className="footer-bottom">
-          <p>Secure global shopping guaranteed.</p>
+          <p>Review product and order details before purchase.</p>
           <div className="trust-badges">
             <div className="trust-badge">
               <ShieldCheck size={16} />
-              <span>Stripe Verified</span>
+              <span>Payment details at checkout</span>
             </div>
             <div className="trust-badge">
               <Truck size={16} />
-              <span>Free Delivery &gt;$25</span>
+              <span>Delivery details</span>
             </div>
             <div className="trust-badge">
               <RotateCcw size={16} />
-              <span>30-Day Returns</span>
+              <span>Review return terms</span>
             </div>
           </div>
         </div>
@@ -8051,29 +7414,29 @@ function Storefront({
       {isCartDrawerOpen && (
         <>
           <div className="cart-drawer-backdrop" onClick={() => setIsCartDrawerOpen(false)} />
-          <aside className="cart-drawer">
+          <aside className="cart-drawer" role="dialog" aria-modal="true" aria-labelledby="shopping-cart-title" ref={cartDrawerRef}>
             <div className="cart-drawer-header">
-              <span>🛒 Shopping Cart</span>
+              <span id="shopping-cart-title">Shopping Cart</span>
               <button type="button" onClick={() => setIsCartDrawerOpen(false)} aria-label="Close cart">
                 <X size={20} />
               </button>
             </div>
             
             <div className="cart-drawer-body">
-              {cartItems.length > 0 && (
+              {cartItems.length > 0 && checkoutReady && discoveryStatus.pricingPolicy && (
                 <div className="shipping-progress-container">
                   <div className="shipping-progress-text">
-                    {subtotal >= freeShippingLimit ? (
-                      <span>🎉 <strong>Congratulations!</strong> You've unlocked Free Shipping!</span>
+                    {shipping === 0 ? (
+                      <span>Estimated shipping: <strong>Free</strong></span>
                     ) : (
-                      <span>Spend <strong>{money(freeShippingLimit - subtotal)}</strong> more for <strong>FREE SHIPPING</strong></span>
+                      <span>{money(remainingForFreeShipping)} more after discounts for estimated free shipping</span>
                     )}
-                    <span>{Math.min(100, Math.round((subtotal / freeShippingLimit) * 100))}%</span>
+                    <span>{shipping === 0 ? 100 : shippingProgress}%</span>
                   </div>
                   <div className="shipping-progress-bar-bg">
                     <div 
                       className="shipping-progress-bar-fill" 
-                      style={{ width: `${Math.min(100, (subtotal / freeShippingLimit) * 100)}%` }} 
+                      style={{ width: `${shipping === 0 ? 100 : shippingProgress}%` }}
                     />
                   </div>
                 </div>
@@ -8094,7 +7457,7 @@ function Storefront({
                         </strong>
                         {variationsStr && (
                           <div style={{ fontSize: '0.75rem', color: '#8c9ba5', margin: '2px 0 4px' }}>
-                            {variationsStr.split('|').map(v => v.replace(':', ': ')).join(', ')}
+                            {selectedOptionLabels(variationsStr, product.variations) || 'Product options need to be updated'}
                           </div>
                         )}
                         <span style={{ fontSize: '0.8rem', color: '#52636a' }}>{money(product.retailMin)} each</span>
@@ -8104,6 +7467,9 @@ function Storefront({
                         <input
                           aria-label={`${product.name} quantity`}
                           min="0"
+                          max={getCartLineLimit(cartKey, product)}
+                          step="1"
+                          inputMode="numeric"
                           type="number"
                           value={quantity}
                           onChange={(event) => setQuantity(cartKey, Number(event.target.value))}
@@ -8183,32 +7549,31 @@ function Storefront({
                     </div>
                   )}
                   <div className="totals-row" style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '4px' }}>
-                    <span>Shipping</span>
-                    <strong>{shipping === 0 ? "Free" : money(shipping)}</strong>
+                    <span>Estimated shipping</span>
+                    <strong>{discoveryStatus.pricingPolicy ? (shipping === 0 ? "Free" : money(shipping)) : "At checkout"}</strong>
                   </div>
                   <div className="totals-row" style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '4px' }}>
                     <span>Estimated tax</span>
-                    <strong>{money(tax)}</strong>
+                    <strong>{discoveryStatus.pricingPolicy ? money(tax) : "At checkout"}</strong>
                   </div>
                   <div className="totals-row" style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 'bold', fontSize: '1.1rem', marginTop: '8px', borderTop: '1px solid #e5eaee', paddingTop: '8px' }}>
-                    <span>Total</span>
-                    <strong>{money(total)}</strong>
+                    <span>Estimated total</span>
+                    <strong>{discoveryStatus.pricingPolicy ? money(total) : "At checkout"}</strong>
                   </div>
                 </div>
 
 
 
-                <form className="checkout-form" onSubmit={(e) => {
-                  submitOrder(e);
-                  setIsCartDrawerOpen(false);
-                }}>
-                  <input value={customerName} onChange={(event) => setCustomerName(event.target.value)} placeholder="Full name" required />
-                  <input value={email} onChange={(event) => setEmail(event.target.value)} placeholder="Email" type="email" required />
+                {confirmation && <p className="store-notice" role="alert">{confirmation}</p>}
+                {!checkoutReady && <p className="checkout-note" role="status">Checkout is currently unavailable. Your cart is retained in this browser tab.</p>}
+                <form className="checkout-form" onSubmit={submitOrder}>
+                  <input value={customerName} onChange={(event) => setCustomerName(event.target.value)} placeholder="Full name" aria-label="Full name" autoComplete="name" required />
+                  <input value={email} onChange={(event) => setEmail(event.target.value)} placeholder="Email" aria-label="Email address" autoComplete="email" inputMode="email" type="email" required />
                   <p className="checkout-note" style={{ fontSize: '0.75rem', color: '#8c9ba5', margin: '8px 0', textAlign: 'center' }}>
-                    Shipping address and payment details are collected securely by Stripe.
+                    Review the final price, shipping and taxes with the payment provider before completing your order.
                   </p>
-                  <button className="primary full" type="submit" disabled={checkoutStatus !== "idle"}>
-                    {checkoutStatus === "redirecting" ? "Opening secure checkout..." : checkoutStatus === "confirming" ? "Confirming payment..." : "Pay with Stripe"}
+                  <button className="primary full" type="submit" disabled={!checkoutReady || cartItems.length === 0 || checkoutStatus !== "idle"}>
+                    {checkoutStatus === "redirecting" ? "Opening secure checkout..." : checkoutStatus === "confirming" ? "Confirming payment..." : !checkoutReady ? "Checkout unavailable" : "Continue to checkout"}
                   </button>
                 </form>
               </div>
@@ -8218,7 +7583,7 @@ function Storefront({
       )}
 
       {/* Toast notifications */}
-      <div className="toast-container">
+      <div className="toast-container" aria-live="polite" aria-atomic="false">
         {toasts.map((toast) => (
           <div
             key={toast.id}
@@ -8235,22 +7600,24 @@ function Storefront({
 
 function ProductQuickView({
   product,
+  mediaAssets,
   onClose,
   onViewDetails,
   onAddToCart,
 }: {
   product: Product;
+  mediaAssets: MediaAsset[];
   onClose: () => void;
   onViewDetails: () => void;
   onAddToCart: () => void;
 }) {
-  const images = getProductImages(product);
+  const images = getProductImages(product, mediaAssets);
 
   return (
     <div className="modal-backdrop" role="presentation">
       <div className="store-product-modal" role="dialog" aria-modal="true" aria-labelledby="quick-view-title">
         <div className="quick-view-media" aria-hidden="true">
-          <img src={images[0]} alt="" />
+          <ProductPhoto src={images[0]} alt={product.name} eager />
         </div>
         <div className="quick-view-copy">
           <div className="modal-header">
@@ -8269,7 +7636,7 @@ function ProductQuickView({
                     borderRadius: '4px',
                     display: 'inline-block'
                   }}>
-                    🔥 Best Seller
+                    Featured
                   </span>
                 )}
               </p>
@@ -8287,10 +7654,10 @@ function ProductQuickView({
               Price <strong>{money(product.retailMin)}</strong>
             </span>
             <span>
-              Availability <strong>{product.inventory > 0 ? "In stock" : "Limited"}</strong>
+              Availability <strong>{product.inventory > 0 ? "In stock" : "Out of stock"}</strong>
             </span>
             <span>
-              Shipping <strong>Free over $25</strong>
+              Shipping <strong>Confirm at checkout</strong>
             </span>
             <span>
               Category <strong>{product.niche}</strong>
@@ -8298,7 +7665,7 @@ function ProductQuickView({
           </div>
 
           <div className="quick-view-notes">
-            {getProductBenefits(product).map((benefit) => (
+            {getProductTrustBadges(product).map((benefit) => (
               <span key={benefit}>{benefit}</span>
             ))}
           </div>
@@ -8376,6 +7743,10 @@ function ProductCoverflowGallery({ product, images, externalActiveIndex }: { pro
   }, [product.id]);
 
   React.useEffect(() => {
+    setActiveImage((current) => Math.min(current, totalImages - 1));
+  }, [totalImages]);
+
+  React.useEffect(() => {
     if (!isZoomOpen) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") setIsZoomOpen(false);
@@ -8400,7 +7771,9 @@ function ProductCoverflowGallery({ product, images, externalActiveIndex }: { pro
             const isActive = index === activeImage;
             return (
               <button
-                aria-label={`View ${product.name} image ${index + 1}`}
+                  aria-label={`View ${product.name} image ${index + 1}`}
+                  tabIndex={absDistance > 3 ? -1 : 0}
+                  aria-hidden={absDistance > 3 ? true : undefined}
                 className={`coverflow-card${isActive ? " active" : ""}`}
                 key={`${product.id}-${image}-${index}`}
                 onClick={() => isActive ? setIsZoomOpen(true) : goToImage(index)}
@@ -8412,7 +7785,7 @@ function ProductCoverflowGallery({ product, images, externalActiveIndex }: { pro
                 }}
                 type="button"
               >
-                <img src={image} alt={isActive ? product.name : ""} />
+                <ProductPhoto src={image} alt={isActive ? product.name : ""} eager={isActive} />
               </button>
             );
           })}
@@ -8441,7 +7814,7 @@ function ProductCoverflowGallery({ product, images, externalActiveIndex }: { pro
               onClick={() => goToImage(index)}
               aria-label={`Select image ${index + 1}`}
             >
-              <img src={image} alt="" />
+              <ProductPhoto src={image} alt="" />
             </button>
           ))}
         </div>
@@ -8474,7 +7847,7 @@ function ProductCoverflowGallery({ product, images, externalActiveIndex }: { pro
                   <ChevronLeft size={24} />
                 </button>
               )}
-              <img src={images[activeImage]} alt={product.name} />
+              <ProductPhoto src={images[activeImage]} alt={product.name} eager />
               {totalImages > 1 && (
                 <button className="image-viewer-nav next" type="button" onClick={goToNext} aria-label="Next image">
                   <ChevronRight size={24} />
@@ -8492,7 +7865,7 @@ function ProductCoverflowGallery({ product, images, externalActiveIndex }: { pro
                     onClick={() => goToImage(index)}
                     aria-label={`Select large image ${index + 1}`}
                   >
-                    <img src={image} alt="" />
+                    <ProductPhoto src={image} alt="" />
                   </button>
                 ))}
               </div>
@@ -8516,12 +7889,11 @@ function ProductListingMediaPreview({
   onClick?: () => void;
 }) {
   const listingMedia = getProductListingMedia(product, mediaAssets);
-  const primaryImage = listingMedia.find((asset) => asset.kind === "image");
   const hasListingVideo = listingMedia.some((asset) => asset.kind === "video");
-  const imageUrl = normalizeMediaUrl(primaryImage?.url) || getProductImages(product)[0];
+  const imageUrl = getProductImages(product, mediaAssets)[0];
   const content = (
     <>
-      <img src={imageUrl} alt="" />
+      <ProductPhoto src={imageUrl} alt={product.name} />
       {hasListingVideo && <span className="listing-video-badge">Video</span>}
     </>
   );
@@ -8551,7 +7923,6 @@ function ProductDetailPage({
   onToggleWishlist,
   getReviewsList,
   getAverageRating,
-  onAddReview,
 }: {
   product: Product;
   products: Product[];
@@ -8566,23 +7937,16 @@ function ProductDetailPage({
   onToggleWishlist: () => void;
   getReviewsList: (product: Product) => ProductReview[];
   getAverageRating: (product: Product) => number;
-  onAddReview: (productId: string, review: ProductReview) => void;
 }) {
   const [activeAccordion, setActiveAccordion] = React.useState<"benefits" | "reviews" | "faq" | null>("benefits");
   const [activeFaqId, setActiveFaqId] = React.useState<string | null>(null);
   const [showSticky, setShowSticky] = React.useState(false);
 
-  // Review form states
-  const [isFormOpen, setIsFormOpen] = React.useState(false);
-  const [formRating, setFormRating] = React.useState(5);
-  const [formAuthor, setFormAuthor] = React.useState("");
-  const [formText, setFormText] = React.useState("");
-
   const [selectedVariations, setSelectedVariations] = React.useState<Record<string, string>>({});
   const [variationError, setVariationError] = React.useState(false);
   const [activeImageIndex, setActiveImageIndex] = React.useState<number | null>(null);
 
-  const images = getProductImages(product);
+  const images = getProductImages(product, mediaAssets);
   const listingMedia = getProductListingMedia(product, mediaAssets);
   const listingVideos = listingMedia.filter((asset) => asset.kind === "video");
   const subcategory = getProductSubcategory(product);
@@ -8622,31 +7986,6 @@ function ProductDetailPage({
 
   const toggleProductFaq = (faqId: string) => {
     setActiveFaqId((current) => (current === faqId ? null : faqId));
-  };
-
-  const handleReviewSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!formAuthor.trim() || !formText.trim()) return;
-
-    const newReview: ProductReview = {
-      id: `rev_custom_${Date.now()}`,
-      author: formAuthor.trim(),
-      rating: formRating,
-      date: "Today",
-      text: formText.trim(),
-      verified: true
-    };
-
-    onAddReview(product.id, newReview);
-    
-    // Reset form
-    setFormAuthor("");
-    setFormText("");
-    setFormRating(5);
-    setIsFormOpen(false);
-    
-    // Automatically open reviews tab to show the new review
-    setActiveAccordion("reviews");
   };
 
   const handleVariationSelect = (variationId: string, optionId: string, imageIndex?: number) => {
@@ -8711,7 +8050,7 @@ function ProductDetailPage({
             <span>{subcategory}</span>
             {product.priority === 1 && (
               <span className="card-badge badge-best-seller" style={{ position: 'relative', top: 'auto', left: 'auto', display: 'inline-flex', padding: '2px 6px', fontSize: '0.62rem' }}>
-                🔥 Best Seller
+                Featured
               </span>
             )}
           </div>
@@ -8734,7 +8073,7 @@ function ProductDetailPage({
               }}
               style={{ fontSize: '0.8rem', color: '#52636a', border: 'none', background: 'none', cursor: 'pointer', textDecoration: 'underline', fontWeight: 600 }}
             >
-              {averageRating} ({totalReviewsCount} Review{totalReviewsCount !== 1 ? 's' : ''})
+              {totalReviewsCount ? `${averageRating} (${totalReviewsCount} Review${totalReviewsCount !== 1 ? "s" : ""})` : "No reviews yet"}
             </button>
           </div>
 
@@ -8742,7 +8081,7 @@ function ProductDetailPage({
 
           <div className="detail-price-row">
             <strong>{money(product.retailMin)}</strong>
-            <small>{product.inventory} in stock</small>
+            <small>{product.inventory > 0 ? `${product.inventory} in stock` : "Out of stock"}</small>
           </div>
 
           {(product.variations || []).filter(v => v.options.length > 0).map(variation => (
@@ -8761,6 +8100,7 @@ function ProductDetailPage({
                       key={option.id}
                       type="button"
                       onClick={() => handleVariationSelect(variation.id, option.id, option.imageIndex)}
+                      aria-pressed={isSelected}
                       style={{
                         padding: '8px 16px',
                         border: `2px solid ${isSelected ? '#1a1f24' : '#e0e0e0'}`,
@@ -8844,7 +8184,7 @@ function ProductDetailPage({
             {/* 2. Customer Reviews */}
             <div className="accordion-item">
               <button className="accordion-header" onClick={() => toggleAccordion("reviews")} type="button">
-                <span>⭐ Verified Reviews ({totalReviewsCount})</span>
+                <span>Customer Reviews ({totalReviewsCount})</span>
                 {activeAccordion === "reviews" ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
               </button>
               {activeAccordion === "reviews" && (
@@ -8852,7 +8192,7 @@ function ProductDetailPage({
                   {/* Reviews Summary Dashboard */}
                   <div className="reviews-summary">
                     <div className="rating-score">
-                      <h3>{averageRating}</h3>
+                      <h3>{totalReviewsCount ? averageRating : "—"}</h3>
                       <div className="stars">
                         {Array.from({ length: 5 }).map((_, i) => (
                           <span key={i} style={{ color: i < Math.round(averageRating) ? '#f39c12' : '#ccc' }}>★</span>
@@ -8878,58 +8218,7 @@ function ProductDetailPage({
                     </div>
                   </div>
 
-                  {/* Review writing trigger */}
-                  {!isFormOpen ? (
-                    <button className="write-review-btn" onClick={() => setIsFormOpen(true)} type="button">
-                      ✍️ Write A Product Review
-                    </button>
-                  ) : (
-                    <form className="review-form" onSubmit={handleReviewSubmit}>
-                      <label>Your Overall Rating</label>
-                      <div className="review-star-picker">
-                        {[1, 2, 3, 4, 5].map((star) => (
-                          <button 
-                            key={star} 
-                            type="button" 
-                            className={star <= formRating ? "active" : ""}
-                            onClick={() => setFormRating(star)}
-                            aria-label={`Rate ${star} star`}
-                          >
-                            <span style={{ fontSize: '1.4rem' }}>★</span>
-                          </button>
-                        ))}
-                      </div>
-
-                      <label htmlFor="reviewAuthor">Your Name</label>
-                      <input 
-                        id="reviewAuthor"
-                        value={formAuthor} 
-                        onChange={(e) => setFormAuthor(e.target.value)} 
-                        placeholder="e.g. Alex M." 
-                        required 
-                      />
-
-                      <label htmlFor="reviewText">Review Comments</label>
-                      <textarea 
-                        id="reviewText"
-                        value={formText} 
-                        onChange={(e) => setFormText(e.target.value)} 
-                        placeholder="What did you like or dislike? How is the quality?" 
-                        rows={3} 
-                        required 
-                      />
-
-                      <div className="review-form-actions">
-                        <button className="cancel" type="button" onClick={() => setIsFormOpen(false)}>
-                          Cancel
-                        </button>
-                        <button className="submit" type="submit">
-                          Submit Review
-                        </button>
-                      </div>
-                    </form>
-                  )}
-
+                  {totalReviewsCount === 0 && <p>No customer reviews yet.</p>}
                   {/* Reviews List */}
                   <div className="review-list" style={{ marginTop: '20px' }}>
                     {reviewsList.map((review) => (
@@ -8998,14 +8287,14 @@ function ProductDetailPage({
       {/* Mobile Sticky Add-to-Cart Bar */}
       <div className={`sticky-cart-bar${showSticky ? " visible" : ""}`}>
         <div className="sticky-cart-info">
-          <img src={images[0]} alt="" />
+          <img src={images[0]} alt={isCatalogIllustration(images[0]) ? "AI product illustration" : ""} loading="lazy" decoding="async" />
           <div className="sticky-cart-text">
             <strong>{product.name}</strong>
             <span>{money(product.retailMin)}</span>
           </div>
         </div>
         <div className="sticky-cart-action">
-          <button type="button" onClick={() => onAddToCart(quantity)}>
+          <button type="button" onClick={handleAddToCartClick}>
             <ShoppingCart size={15} />
             <span>Add</span>
           </button>
@@ -9023,7 +8312,7 @@ function ProductDetailPage({
           <div className="related-grid">
             {relatedProducts.map((relatedProduct) => (
               <button className="related-card" key={relatedProduct.id} type="button" onClick={() => onOpenProduct(relatedProduct)}>
-                <img src={getProductImages(relatedProduct)[0]} alt="" />
+                <ProductPhoto src={getProductImages(relatedProduct, mediaAssets)[0]} alt={relatedProduct.name} />
                 <span>{getProductSubcategory(relatedProduct)}</span>
                 <strong>{relatedProduct.name}</strong>
                 <small>{money(relatedProduct.retailMin)}</small>
@@ -9226,29 +8515,6 @@ function normalizeStoredOrder(order: Order | Partial<Order> | ApiOrder): Order {
   };
 }
 
-function loadAdminSession() {
-  try {
-    const stored = localStorage.getItem(adminSessionKey);
-    if (stored) {
-      const parsed = JSON.parse(stored) as { email?: string; signedInAt?: string; isAdmin?: boolean };
-      if (Boolean(parsed.signedInAt) && (parsed.email?.toLowerCase() === adminEmail.toLowerCase() || parsed.isAdmin)) {
-        return true;
-      }
-    }
-
-    const customerStored = localStorage.getItem("p4tp_customer");
-    if (!customerStored) return false;
-    const customer = JSON.parse(customerStored) as { email?: string; isAdmin?: boolean };
-    const customerIsAdmin = customer.isAdmin || customer.email?.toLowerCase() === adminEmail.toLowerCase();
-    if (customerIsAdmin && customer.email) {
-      saveAdminSession(customer.email);
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
 
 function mergeOrders(current: Order[], imported: Array<Order | Partial<Order> | ApiOrder>) {
   const byId = new Map(current.map((order) => [order.id, order]));
@@ -9299,7 +8565,7 @@ function centsToDollars(valueToConvert: unknown) {
 
 function readPendingCheckout(): OrderDraft | null {
   try {
-    const stored = localStorage.getItem(pendingCheckoutKey);
+    const stored = sessionStorage.getItem(pendingCheckoutKey);
     if (!stored) return null;
     const parsed = JSON.parse(stored) as OrderDraft;
     return parsed && Array.isArray(parsed.items) ? parsed : null;
@@ -9414,14 +8680,14 @@ function phoneLeadEmail(phone: string) {
 function loadMedusaConnection(): MedusaConnection {
   try {
     const stored = localStorage.getItem(medusaConfigKey);
-    if (stored) return { baseUrl: "http://localhost:9000", apiKey: "", ...JSON.parse(stored) };
+    if (stored) return { baseUrl: JSON.parse(stored).baseUrl || "http://localhost:9000", apiKey: "" };
   } catch {
     return { baseUrl: "http://localhost:9000", apiKey: "" };
   }
 
   return {
     baseUrl: import.meta.env.VITE_MEDUSA_BACKEND_URL || "http://localhost:9000",
-    apiKey: import.meta.env.VITE_MEDUSA_ADMIN_API_KEY || "",
+    apiKey: "",
   };
 }
 
@@ -9630,10 +8896,33 @@ function getProductSubcategory(product: Product | ProductForm) {
   return "Featured";
 }
 
-function getProductImages(product: Product) {
-  if (product.images?.length) return product.images.map(normalizeMediaUrl).filter(Boolean);
-  const fallback = productImageFallbacks[getProductSubcategory(product)] || productImageFallbacks.Featured;
-  return fallback.map((url) => `${url}&auto=format&fit=crop&w=1200&q=80`);
+const productPhotoPending = `${import.meta.env.BASE_URL}product-photo-pending.svg`;
+
+function getProductImages(product: Product, mediaAssets: MediaAsset[] = []) {
+  const listingImages = getProductListingMedia(product, mediaAssets)
+    .filter((asset) => asset.kind === "image")
+    .map((asset) => asset.url);
+  const illustration = getCatalogIllustration(product.id, slugify(product.name), import.meta.env.BASE_URL);
+  return resolveProductImageUrls(product.images, listingImages, normalizeMediaUrl, illustration || productPhotoPending);
+}
+
+function ProductPhoto({ src, alt, eager = false }: { src: string; alt: string; eager?: boolean }) {
+  const [failedUrl, setFailedUrl] = React.useState<string | null>(null);
+  const isMissing = !src || src === productPhotoPending || failedUrl === src;
+  const isIllustration = !isMissing && isCatalogIllustration(src);
+  const photo = <img
+    src={isMissing ? productPhotoPending : src}
+    loading={eager ? "eager" : "lazy"}
+    decoding="async"
+    alt={isMissing ? (alt ? `${alt}: product photo pending` : "Product photo pending") : isIllustration ? `${alt || "Product"}: AI illustration; actual appearance may vary` : alt}
+    onError={() => { if (!isMissing) setFailedUrl(src); }}
+    style={isMissing || isIllustration ? { objectFit: "contain", background: "#f4f2ed" } : undefined}
+  />;
+  if (!isIllustration) return photo;
+  return <span className="catalog-illustration-wrap">
+    {photo}
+    <span className="catalog-illustration-label">AI illustration · appearance may vary</span>
+  </span>;
 }
 
 function getProductListingMedia(product: Product, mediaAssets: MediaAsset[]) {
@@ -9645,71 +8934,24 @@ function getProductListingMedia(product: Product, mediaAssets: MediaAsset[]) {
 }
 
 function getConsumerCopy(product: Product) {
-  const subcategory = getProductSubcategory(product);
-  const angle = product.contentAngle.trim();
-  if (angle) {
-    const hasExistingFormatting = /[\r\n]|(^|\n)\s*([-*•]|\d+[.)])\s+/.test(angle);
-    if (hasExistingFormatting) return angle;
-    if (product.subdomain === "beauty") return `${angle}. Easy to add to a daily routine and simple enough to demo at a glance.`;
-    if (product.subdomain === "pets") return `${angle}. Built for everyday pet-owner messes, outings, and calmer routines.`;
-    if (product.subdomain === "home") return `${angle}. A practical home upgrade with a clear use case and giftable price point.`;
-    return `${angle}. A simple fitness helper for home workouts, recovery, or active days.`;
-  }
-
-  if (product.subdomain === "beauty") return `A ${subcategory.toLowerCase()} pick for fast routines, easy gifting, and visible everyday value.`;
-  if (product.subdomain === "pets") return `A ${subcategory.toLowerCase()} pick for pet owners who want less friction in daily care.`;
-  if (product.subdomain === "home") return "A useful home upgrade selected for simple setup and everyday value.";
-  return "A fitness helper selected for straightforward use and clear routine support.";
+  return consumerCopy(product);
 }
 
-function getProductBenefits(product: Product | ProductForm) {
-  const subcategory = getProductSubcategory(product);
-  if (product.subdomain === "beauty") {
-    if (subcategory === "Hair Care") return ["Protects styling time", "Low-friction morning or overnight routine", "Strong bundle fit with beauty add-ons"];
-    if (subcategory === "LED Beauty Devices") return ["Premium at-home spa positioning", "Strong visual demo potential", "Easy upgrade path into beauty bundles"];
-    if (subcategory === "Self-Care Essentials") return ["Clear before-and-after story", "Simple routine education", "Accessible price for first-time buyers"];
-    return ["Quick refresh use case", "Compact and giftable", "Easy add-on for beauty bundles"];
-  }
-
-  if (product.subdomain === "pets") {
-    if (subcategory === "Travel & Adventure") return ["Solves a visible daily mess", "Great for walks, cars, and errands", "Easy pet-owner gift"];
-    if (subcategory === "Comfort & Sleep") return ["Supports calmer downtime", "Clear emotional purchase driver", "Pairs well with pet essentials"];
-    if (subcategory === "Feeding Essentials") return ["Convenience-led daily routine", "Useful for busy households", "Strong practical value"];
-    if (subcategory === "Pet Wellness") return ["Clear night-walk safety angle", "Simple visual demo", "Impulse-friendly accessory"];
-    return ["Keeps pets engaged", "Easy indoor-use story", "Great checkout add-on"];
-  }
-
-  if (product.subdomain === "home") return ["Simple setup", "Everyday utility", "Giftable home upgrade"];
-  if (product.subdomain === "automotive") return ["Professional garage results", "Premium detailing performance", "Enthusiast trusted quality"];
-  return ["Routine support", "Easy to use at home", "Clear demo potential"];
-}
-
-function getDefaultProductTrustBadges(product: Product | ProductForm) {
-  return [...getProductBenefits(product).slice(0, 2), "Secure Checkout"];
+function getDefaultProductTrustBadges(_product: Product | ProductForm): string[] {
+  return [];
 }
 
 function getProductTrustBadges(product: Product) {
-  const customBadges = (product.trustBadges || []).map((badge) => badge.trim()).filter(Boolean);
+  const customBadges = (product.publicDetailsApproved ? product.trustBadges || [] : []).map((badge) => badge.trim()).filter(Boolean);
   return customBadges.length > 0 ? customBadges : getDefaultProductTrustBadges(product);
 }
 
-function getDefaultProductHighlights(product: Product | ProductForm): ProductHighlight[] {
-  return [
-    ...getProductBenefits(product).map((benefit) => ({
-      id: benefit.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || `highlight-${benefit.length}`,
-      label: benefit,
-      description: "Engineered for professional-grade performance and daily reliability.",
-    })),
-    {
-      id: "free-shipping",
-      label: "Free Shipping",
-      description: "Automatically qualifies for free shipping (minimum $25 checkout).",
-    },
-  ];
+function getDefaultProductHighlights(_product: Product | ProductForm): ProductHighlight[] {
+  return [];
 }
 
 function getProductHighlights(product: Product) {
-  const customHighlights = (product.productHighlights || [])
+  const customHighlights = (product.publicDetailsApproved ? product.productHighlights || [] : [])
     .map((highlight) => ({
       ...highlight,
       label: highlight.label.trim(),
@@ -9721,26 +8963,14 @@ function getProductHighlights(product: Product) {
 
 function getDefaultProductFaqs(): ProductFaq[] {
   return [
-    {
-      id: "shipping-window",
-      question: "When will my order ship?",
-      answer: "All orders are processed and shipped from our fulfillment center within 24-48 hours. Shipping usually takes 3 to 7 business days.",
-    },
-    {
-      id: "delivery-tracking",
-      question: "How do I track my delivery?",
-      answer: "Once shipped, you will receive a tracking reference code. You can paste this code into the Order Tracking tab in the menu to track milestones in real-time.",
-    },
-    {
-      id: "return-policy",
-      question: "What is your return policy?",
-      answer: "We offer a 30-day money-back guarantee. If you are not fully satisfied, return your item in original packaging for a full, hassle-free refund.",
-    },
+    { id: "shipping-window", question: "When will my order ship?", answer: "Confirm the current delivery estimate before placing your order. Timing may vary by product and destination." },
+    { id: "delivery-tracking", question: "How do I track my delivery?", answer: "Check Track Order in the store menu when your tracking reference is available." },
+    { id: "return-policy", question: "What is the return policy?", answer: "Confirm the current return terms with the seller before purchase." },
   ];
 }
 
 function getProductFaqs(product: Product) {
-  const customFaqs = (product.faqs || [])
+  const customFaqs = (product.publicDetailsApproved ? product.faqs || [] : [])
     .map((faq) => ({
       ...faq,
       question: faq.question.trim(),
@@ -9752,11 +8982,9 @@ function getProductFaqs(product: Product) {
 
 function getProductSeo(product: Product) {
   return {
-    title: product.seoTitle?.trim() || `${product.name} | Products4ThePeople`,
+    title: (product.publicDetailsApproved && product.seoTitle?.trim()) || `${product.name} | Products4ThePeople`,
     description:
-      product.seoDescription?.trim() ||
-      product.contentAngle ||
-      `Shop ${product.name} from Products4ThePeople with simple checkout and fast fulfillment updates.`,
+      (product.publicDetailsApproved && product.seoDescription?.trim()) || consumerCopy(product),
   };
 }
 
@@ -9791,123 +9019,6 @@ function removeJsonLd() {
   if (existing) existing.remove();
 }
 
-const productImageFallbacks: Record<string, string[]> = {
-  // Beauty (GlowTheory)
-  "LED Beauty Devices": [
-    "https://images.unsplash.com/photo-1570172619644-dfd03ed5d881?",
-    "https://images.unsplash.com/photo-1512496015851-a90fb38ba796?",
-    "https://images.unsplash.com/photo-1596462502278-27bfdc403348?",
-  ],
-  "Anti-Aging": [
-    "https://images.unsplash.com/photo-1556228578-8c89e6adf883?",
-    "https://images.unsplash.com/photo-1620916566398-39f1143ab7be?",
-  ],
-  "Hair Care": [
-    "https://images.unsplash.com/photo-1522337660859-02fbefca4702?",
-    "https://images.unsplash.com/photo-1562322140-8baeececf3df?",
-    "https://images.unsplash.com/photo-1527799820374-dcf8d9d4a388?",
-  ],
-  "Facial Sculpting": [
-    "https://images.unsplash.com/photo-1608248543803-ba4f8c70ae0b?",
-    "https://images.unsplash.com/photo-1598440947619-2c35fc9aa908?",
-  ],
-  "Self-Care Essentials": [
-    "https://images.unsplash.com/photo-1556228720-195a672e8a03?",
-    "https://images.unsplash.com/photo-1522335789203-aabd1fc54bc9?",
-  ],
-  "Beauty Bundles": [
-    "https://images.unsplash.com/photo-1512496015851-a90fb38ba796?",
-  ],
-
-  // Pets (Wagwell)
-  "Travel & Adventure": [
-    "https://images.unsplash.com/photo-1601758124510-52d02ddb7cbd?",
-    "https://images.unsplash.com/photo-1548199973-03cce0bbc87b?",
-  ],
-  "Feeding Essentials": [
-    "https://images.unsplash.com/photo-1558944351-cfb7eaa395f6?",
-  ],
-  "Grooming": [
-    "https://images.unsplash.com/photo-1516733725897-1aa73b87c8e8?",
-  ],
-  "Comfort & Sleep": [
-    "https://images.unsplash.com/photo-1548199973-03cce0bbc87b?",
-    "https://images.unsplash.com/photo-1534361960057-19889db9621e?",
-  ],
-  "Toys & Enrichment": [
-    "https://images.unsplash.com/photo-1534361960057-19889db9621e?",
-    "https://images.unsplash.com/photo-1583511655857-d19b40a7a54e?",
-  ],
-  "Pet Wellness": [
-    "https://images.unsplash.com/photo-1548199973-03cce0bbc87b?",
-  ],
-
-  // Fitness (RecoverLab)
-  "Massage Recovery": [
-    "https://images.unsplash.com/photo-1519826310-790ab6143b66?",
-  ],
-  "Cold Therapy": [
-    "https://images.unsplash.com/photo-1506126613408-eca07ce68773?",
-  ],
-  "Mobility": [
-    "https://images.unsplash.com/photo-1544367567-0f2fcb009e0b?",
-  ],
-  "Compression": [
-    "https://images.unsplash.com/photo-1517838277536-f5f99be501cd?",
-  ],
-  "Sleep Optimization": [
-    "https://images.unsplash.com/photo-1511295742364-927d44afca6b?",
-  ],
-  "Recovery Bundles": [
-    "https://images.unsplash.com/photo-1517838277536-f5f99be501cd?",
-  ],
-
-  // Home (NestTheory)
-  "Kitchen Organization": [
-    "https://images.unsplash.com/photo-1556911220-e15b29be8c8f?",
-  ],
-  "Closet Solutions": [
-    "https://images.unsplash.com/photo-1595428774223-ef52624120d2?",
-  ],
-  "Bathroom Storage": [
-    "https://images.unsplash.com/photo-1584622650111-993a426fbf0a?",
-  ],
-  "Workspace Setup": [
-    "https://images.unsplash.com/photo-1527689368864-3a821dbccc34?",
-  ],
-  "Entryway Essentials": [
-    "https://images.unsplash.com/photo-1505693416388-ac5ce068fe85?",
-  ],
-  "Space Saving Products": [
-    "https://images.unsplash.com/photo-1513694203232-719a280e022f?",
-  ],
-
-  // Automotive (DriveCraft)
-  "Exterior Wash": [
-    "https://images.unsplash.com/photo-1607860108855-64acf2078ed9?",
-  ],
-  "Interior Care": [
-    "https://images.unsplash.com/photo-1563720223185-11003d516935?",
-  ],
-  "Paint Protection": [
-    "https://images.unsplash.com/photo-1618843479313-40f8afb4b4d8?",
-  ],
-  "Wheels & Tires": [
-    "https://images.unsplash.com/photo-1580273916550-e323be2ae537?",
-  ],
-  "Detailing Tools": [
-    "https://images.unsplash.com/photo-1507136566006-cfc505b114fc?",
-  ],
-  "Garage Essentials": [
-    "https://images.unsplash.com/photo-1580273916550-e323be2ae537?",
-  ],
-
-  Featured: [
-    "https://images.unsplash.com/photo-1556742049-0cfed4f6a45d?",
-    "https://images.unsplash.com/photo-1607083206968-13611e3d76db?",
-    "https://images.unsplash.com/photo-1472851294608-062f824d29cc?",
-  ],
-};
 
 function matchesAny(text: string, terms: string[]) {
   return terms.some((term) => text.includes(term));
@@ -9917,7 +9028,8 @@ function money(value: number) {
   return new Intl.NumberFormat("en-US", {
     style: "currency",
     currency: "USD",
-    maximumFractionDigits: 0,
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
   }).format(value);
 }
 
@@ -9987,6 +9099,7 @@ function parseSeedCsv(csv: string, existingProducts: Product[]) {
         ...product,
         id: uniqueId(product.id, existingProducts),
         images: parseImageList(row.images || row.image_urls || row.image_url),
+        draftConceptImage: /^draft-concepts\/[a-z0-9-]+\.webp$/.test(value(row.draft_concept_image)) ? value(row.draft_concept_image) : undefined,
         seoTitle: value(row.seo_title),
         seoDescription: value(row.seo_description),
       };
@@ -10058,7 +9171,7 @@ function mapMedusaProduct(product: MedusaProduct): Product {
 function normalizeStatus(status: unknown): ProductStatus {
   const normalized = value(status).toLowerCase();
   if (normalized === "published") return "Active";
-  if (normalized === "proposed") return "Review";
+  if (normalized === "proposed" || normalized === "review") return "Review";
   return "Draft";
 }
 
@@ -10336,7 +9449,7 @@ function ResearchWorkspace({ products, setProducts, setNotice }: ResearchWorkspa
       setNotice(res.message);
       
       // Update local catalog products list
-      const productRes = await fetch(apiUrl("/products"));
+      const productRes = await apiRequest(apiUrl("/products"));
       if (productRes.ok) {
         const prodData = await productRes.json();
         setProducts(prodData.products || []);

@@ -7,14 +7,20 @@ import Stripe from "stripe";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { requiresSafetyReview } from "../src/lib/catalogCopy.ts";
+import { authoritativeCart, CheckoutValidationError } from "./checkout-safety.ts";
+import { createAdminAuth, readCookie, originAllowed, trackingToken, verifyTrackingToken, publicTrackingView } from "./admin-auth.ts";
+import { escapeHtml as escapeDiscoveryHtml, publicStorefrontProducts, buildDiscoveryItems, parseDiscoveryConfig, renderCatalogPage, renderProductPage, toSitemap, toChatGptFeed, toGoogleFeed } from "./discovery.ts";
 
 dotenv.config();
 
 const { Pool } = pg;
 const port = Number(process.env.API_PORT || 4000);
 const databaseUrl = process.env.DATABASE_URL;
-const adminEmail = process.env.VITE_ADMIN_EMAIL || process.env.ADMIN_EMAIL || "admin@products4thepeople.com";
-const adminPassword = process.env.VITE_ADMIN_PASSWORD || process.env.ADMIN_PASSWORD || "change-this-password";
+const adminEmail = process.env.ADMIN_EMAIL || "";
+const adminPassword = process.env.ADMIN_PASSWORD || "";
+const adminAuth = createAdminAuth();
+const trackingSecret = process.env.ORDER_TRACKING_SECRET || "";
 const saleNotifyEnabled = process.env.SALE_NOTIFY_ENABLED !== "false";
 const saleNotifyExtraEmails = (process.env.SALE_NOTIFY_EMAILS || "")
   .split(",")
@@ -173,9 +179,14 @@ const productSchema = z.object({
   priority: z.number(),
   aliexpressSearchUrl: z.string(),
   contentAngle: z.string(),
+  customerDescription: z.string().max(5000).optional(),
+  publicDetailsApproved: z.boolean().optional(),
+  safetyReviewApproved: z.boolean().optional(),
   status: z.enum(["Active", "Review", "Draft"]),
   inventory: z.number(),
   images: z.array(z.string()).optional(),
+  sourcingReviewRequired:z.boolean().optional(),
+  draftConceptImage: z.string().regex(/^draft-concepts\/[a-z0-9-]+\.webp$/).optional(),
   trustBadges: z.array(z.string()).optional(),
   productHighlights: z.array(z.object({
     id: z.string().min(1),
@@ -198,7 +209,13 @@ const productSchema = z.object({
   seoTitle: z.string().optional(),
   seoDescription: z.string().optional(),
   source: z.enum(["seed", "local", "medusa"]).optional(),
-}).passthrough();
+}).passthrough().superRefine((product, ctx) => {
+  // Researched drafts require actual sourcing and an attached real photo before activation.
+  if (product.status === "Active" && (product.draftConceptImage || product.sourcingReviewRequired) &&
+      (!(product.costMin > 0) || !(product.inventory > 0) || !(product.images || []).some(url => /^https?:\/\/|^\/uploads\//i.test(url) && !/draft-concepts|catalog-illustrations|product-photo-pending/i.test(url)))) {
+    ctx.addIssue({code:"custom",message:"Verify real supplier cost, available inventory and a licensed actual product photo before publishing this research draft."});
+  }
+});
 
 const orderItemSchema = z.object({
   productId: z.string().min(1),
@@ -284,7 +301,34 @@ const mediaUploadSchema = mediaUrlSchema.extend({
 // App initialization
 const app = express();
 const uploadBodyLimit = process.env.UPLOAD_BODY_LIMIT || "150mb";
-app.use(cors({ origin: process.env.CORS_ORIGIN || true }));
+const configuredOrigins = new Set<string>();
+for (const value of [process.env.PUBLIC_SITE_URL || "https://products4thepeople.com", ...(process.env.CORS_ORIGIN || "").split(",")]) {
+  try { if(value.trim()) configuredOrigins.add(new URL(value.trim()).origin); } catch { /* Invalid origin is not trusted. */ }
+}
+const localDev = process.env.AUTH_INSECURE_LOCAL_DEV === "true" && [...configuredOrigins].every(origin => /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin));
+const cookieName = localDev ? "p4tp_admin_dev" : "__Host-p4tp_admin";
+const adminCookieOptions = { httpOnly:true,secure:!localDev,sameSite:"strict" as const,path:"/" };
+app.use(cors({ origin: (origin, callback) => callback(null, !origin || originAllowed(origin, configuredOrigins)), credentials:true }));
+
+// Stripe signs the raw body. Never run this endpoint through JSON parsing first.
+app.post("/api/stripe/webhook", express.raw({type:"application/json",limit:"1mb"}), async (request,response) => {
+  const secret=process.env.STRIPE_WEBHOOK_SECRET || "";
+  if (!stripe || !secret.startsWith("whsec_") || (databaseUrl && !usePostgres)) return response.status(503).send("Webhook unavailable");
+  let event:Stripe.Event;
+  try { event=stripe.webhooks.constructEvent(request.body,String(request.header("Stripe-Signature")||""),secret); }
+  catch { return response.status(400).send("Signature verification failed"); }
+  if(event.type!=="checkout.session.completed" && event.type!=="checkout.session.async_payment_succeeded") return response.json({received:true});
+  const session=event.data.object as Stripe.Checkout.Session;
+  if(session.metadata?.p4tp_checkout!=="1" || session.payment_status!=="paid") return response.json({received:true});
+  try {
+    await reconcileCheckoutSession(session.id);
+    response.json({received:true});
+  } catch(error) {
+    console.error("Verified checkout webhook requires reconciliation:",error instanceof CheckoutValidationError?error.message:"processing unavailable");
+    // Stripe retries transient processing failures; duplicate deliveries are safe.
+    response.status(500).send("Reconciliation unavailable");
+  }
+});
 app.use(express.json({ limit: uploadBodyLimit }));
 app.use(express.urlencoded({ extended: true, limit: uploadBodyLimit }));
 app.use("/uploads", express.static(UPLOAD_DIR));
@@ -297,24 +341,39 @@ app.use((error: any, _request: express.Request, response: express.Response, next
   next(error);
 });
 
-// Auth middleware
+// Admin authentication: server-side session, never browser-supplied role or password header.
+function sessionToken(request: express.Request) {
+  return readCookie(request.headers.cookie, cookieName);
+}
+function isAdminRequest(request: express.Request) {
+  return Boolean(adminAuth.verify(sessionToken(request),adminEmail));
+}
 function requireAdmin(request: express.Request, response: express.Response, next: express.NextFunction) {
-  const email = String(request.header("x-admin-email") || "");
-  const password = String(request.header("x-admin-password") || "");
-
-  if (!isAdminRequest(request)) {
-    response.status(401).json({ error: "Admin authentication required" });
-    return;
+  if (!isAdminRequest(request)) return response.status(401).json({ error: "Admin authentication required" });
+  if (!["GET","HEAD","OPTIONS"].includes(request.method) && !originAllowed(request.get("Origin"), configuredOrigins)) {
+    return response.status(403).json({ error: "Request origin not authorized" });
   }
-
   next();
 }
-
-function isAdminRequest(request: express.Request) {
-  const email = String(request.header("x-admin-email") || "");
-  const password = String(request.header("x-admin-password") || "");
-  return email.toLowerCase() === adminEmail.toLowerCase() && password === adminPassword;
-}
+app.post("/api/admin/login", (request, response) => {
+  if (!originAllowed(request.get("Origin"), configuredOrigins)) return response.status(403).json({error:"Request origin not authorized"});
+  const result=adminAuth.login(request.body?.email,request.body?.password,adminEmail,adminPassword,request.ip || "unknown");
+  response.set("Cache-Control","no-store");
+  if(result.status==="unavailable") return response.status(503).json({error:"Admin sign-in is not configured. Ask the owner to set server-only credentials."});
+  if(result.status==="limited") return response.status(429).json({error:"Too many sign-in attempts. Try again later."});
+  if(result.status!=="ok") return response.status(401).json({error:"Invalid admin credentials."});
+  adminAuth.logout(sessionToken(request));
+  response.cookie(cookieName,result.token,{...adminCookieOptions,maxAge:result.maxAge}).json({authenticated:true,email:result.email});
+});
+app.get("/api/admin/session", (request,response) => {
+  const session=adminAuth.verify(sessionToken(request),adminEmail);
+  response.set("Cache-Control","no-store").json({authenticated:Boolean(session),email:session?.email || undefined});
+});
+app.post("/api/admin/logout", (request,response) => {
+  if (!originAllowed(request.get("Origin"),configuredOrigins)) return response.status(403).json({error:"Request origin not authorized"});
+  adminAuth.logout(sessionToken(request));
+  response.clearCookie(cookieName,adminCookieOptions).set("Cache-Control","no-store").json({ok:true});
+});
 
 function isEmailAddress(value: unknown) {
   return z.string().email().safeParse(value).success;
@@ -339,7 +398,8 @@ function buildTrackingLink(order: any) {
   const appBaseInput = (process.env.PUBLIC_APP_BASE || "/").trim() || "/";
   const appBase = appBaseInput.startsWith("/") ? appBaseInput : `/${appBaseInput}`;
   const normalizedBase = appBase.endsWith("/") ? appBase : `${appBase}/`;
-  return `${siteUrl}${normalizedBase}?track_order=${encodeURIComponent(String(order.id || ""))}`;
+  const token=trackingToken(String(order.id || ""),trackingSecret);
+  return token ? `${siteUrl}${normalizedBase}#track/${encodeURIComponent(String(order.id || ""))}/${encodeURIComponent(token)}` : `${siteUrl}${normalizedBase}#kb`;
 }
 
 function buildTrackingDetails(order: any) {
@@ -724,10 +784,19 @@ async function notifyCustomerOrderUpdate(order: any, updateLabel: string) {
   }
 }
 
+// A configured production database failing must not silently switch commerce
+// operations to a different JSON file. Health remains independently readable.
+app.use("/api", (_request, response, next) => {
+  if (databaseUrl && !usePostgres) return response.status(503).json({error:"Catalog database temporarily unavailable."});
+  next();
+});
+
 // REST API Endpoints
 app.get("/health", async (_request, response) => {
+  if (databaseUrl && !usePostgres) return response.status(503).json({ ok: false, service: "p4tp-api", dbMode: "PostgreSQL unavailable" });
   if (usePostgres) {
-    await pool.query("select 1");
+    try { await pool.query("select 1"); }
+    catch { return response.status(503).json({ ok: false, service: "p4tp-api", dbMode: "PostgreSQL unavailable" }); }
   }
   response.json({ 
     ok: true, 
@@ -745,9 +814,14 @@ app.get("/api/public-config", (_request, response) => {
   });
 });
 
-app.get("/api/products", async (_request, response) => {
+app.get("/api/products", async (request, response) => {
   const products = await getProductsDb();
-  response.json({ products });
+  // Public callers do not receive draft listings, supplier links or wholesale costs.
+  response.set("Cache-Control","no-store").json({ products: isAdminRequest(request) ? products : publicStorefrontProducts(products) });
+});
+
+app.get("/api/admin/catalog", requireAdmin, async (_request, response) => {
+  response.set("Cache-Control","no-store").json({products:await getProductsDb()});
 });
 
 app.put("/api/products", requireAdmin, async (request, response) => {
@@ -785,7 +859,7 @@ app.patch("/api/products/:id/status", requireAdmin, async (request, response) =>
 });
 
 app.delete("/api/products/:id", requireAdmin, async (request, response) => {
-  const product = await deleteProductDb(request.params.id);
+  const product = await deleteProductDb(String(request.params.id || ""));
   if (!product) {
     response.status(404).json({ error: "Product not found" });
     return;
@@ -798,41 +872,58 @@ app.get("/api/orders", requireAdmin, async (_request, response) => {
   response.json({ orders });
 });
 
-app.post("/api/orders", async (request, response) => {
-  const orderInput = createOrderSchema.parse(request.body);
-  
-  let customerName = orderInput.customerName;
-  let address = orderInput.address;
-
-  if (orderInput.stripeSessionId && orderInput.stripeSessionId.startsWith("mock_")) {
-    const mockSession = mockSessions.get(orderInput.stripeSessionId);
-    if (mockSession) {
-      customerName = mockSession.customerName || customerName;
-      address = mockSession.cancelUrl || address; // We saved billing address inside cancelUrl during complete redirect
+// Verified payment reconciliation: webhook and return-page share the same
+// processor-derived record and idempotent insert, never browser prices or status.
+async function reconcileCheckoutSession(sessionId: string, expectedEmail?: string) {
+    if (!stripe || !sessionId) throw new CheckoutValidationError("A verified payment session is required.");
+    const session = await stripe.checkout.sessions.retrieve(sessionId);
+    const email = (session.customer_details?.email || session.customer_email || "").trim().toLowerCase();
+    if (session.payment_status !== "paid" || session.status !== "complete" || session.currency !== "usd" ||
+        !email || (expectedEmail && email !== expectedEmail.toLowerCase()) || typeof session.amount_total !== "number" ||
+        session.metadata?.p4tp_checkout !== "1") throw new CheckoutValidationError("Payment was not confirmed.");
+    const existing = (await getOrdersDb()).find(order => order.stripeSessionId === session.id);
+    if (existing) return {order:existing, created:false};
+    const lineItems = await stripe.checkout.sessions.listLineItems(session.id, {limit:100,expand:["data.price.product"]});
+    if (lineItems.has_more) throw new CheckoutValidationError("Order requires manual reconciliation.");
+    const items = lineItems.data.flatMap(line => {
+      const product = line.price?.product;
+      if (!product || typeof product === "string" || !("metadata" in product) || !product.metadata?.product_id) return [];
+      const quantity = line.quantity || 0;
+      if (!quantity) return [];
+      return [{productId:product.metadata.product_id,name:product.metadata.catalog_name || line.description || product.name,quantity,price:line.amount_total / (100 * quantity),variations:product.metadata.variations || ""}];
+    });
+    const subtotal=Number(session.metadata.subtotal_cents);
+    const shipping=Number(session.metadata.shipping_cents);
+    const tax=Number(session.metadata.tax_cents);
+    if(items.length===0 || ![subtotal,shipping,tax].every(x=>Number.isSafeInteger(x)&&x>=0) ||
+       subtotal+shipping+tax!==session.amount_total ||
+       Math.abs(items.reduce((sum,i)=>sum+i.price*i.quantity*100,0)-subtotal)>0.5) throw new CheckoutValidationError("Order requires manual reconciliation.");
+    const shippingDetails=session.collected_information?.shipping_details;
+    const shippingAddress=shippingDetails?.address;
+    const address=shippingAddress?[shippingAddress.line1,shippingAddress.line2,shippingAddress.city,shippingAddress.state,shippingAddress.postal_code,shippingAddress.country].filter(Boolean).join(", "):"Shipping address requires owner review";
+    const order=orderSchema.parse({
+      customerName:shippingDetails?.name || session.customer_details?.name || "Customer",
+      email,address,items,subtotal:subtotal/100,shipping:shipping/100,tax:tax/100,total:session.amount_total/100,
+      paymentStatus:session.livemode?"paid":"pending",stripeSessionId:session.id,
+      id:"P4TP-"+crypto.createHash("sha256").update(session.id).digest("hex").slice(0,20).toUpperCase(),
+      createdAt:new Date(session.created*1000).toISOString(),status:"Needs review"
+    });
+    const inserted=await insertCheckoutOrderOnceDb(order,session.livemode);
+    if(inserted.created && session.livemode) {
+      // Only the writer that actually inserted the real order may send confirmation.
+      void notifyAdminsOfOrder(inserted.order).catch(()=>{});
+      void notifyCustomerOrderUpdate(inserted.order,"Order confirmation").catch(()=>{});
     }
+    return inserted;
+}
+app.post("/api/orders", async (request,response) => {
+  const input=createOrderSchema.parse(request.body);
+  try {
+    const result=await reconcileCheckoutSession(input.stripeSessionId || "",input.email);
+    response.status(result.created?201:200).json({order:result.order});
+  } catch(error) {
+    response.status(409).json({error:error instanceof CheckoutValidationError?error.message:"Order could not be reconciled automatically. Contact the store before retrying payment."});
   }
-
-  const order = orderSchema.parse({
-    ...orderInput,
-    customerName,
-    address,
-    id: `P4TP-${Date.now().toString(36).toUpperCase()}`,
-    createdAt: new Date().toISOString(),
-    shipping: orderInput.shipping ?? 0,
-    tax: orderInput.tax ?? 0,
-    total: orderInput.total ?? orderInput.subtotal,
-    paymentStatus: orderInput.paymentStatus ?? "unpaid",
-    status: orderInput.paymentStatus === "paid" ? "Ready to fulfill" : "Needs review",
-  });
-
-  await upsertOrderDb(order);
-  void notifyAdminsOfOrder(order).catch((error) => {
-    console.error("Sale notification failed:", error instanceof Error ? error.message : error);
-  });
-  void notifyCustomerOrderUpdate(order, "Order confirmation").catch((error) => {
-    console.error("Customer order notification failed:", error instanceof Error ? error.message : error);
-  });
-  response.status(201).json({ order });
 });
 
 app.post("/api/orders/bulk", requireAdmin, async (request, response) => {
@@ -903,7 +994,7 @@ app.post("/api/contacts", async (request, response) => {
   const phone = input.phone?.trim() || "";
   const wantsSms = Boolean(input.wantsSms);
   const couponCode = input.couponCode?.trim().toUpperCase() || "";
-  const allowedRole = isAdminRequest(request) ? input.role : undefined;
+  const allowedRole = undefined;
   const subscribedAddress = `Subscribed via ${source} (${storeLabel})`;
 
   if (usePostgres) {
@@ -985,7 +1076,7 @@ app.post("/api/contacts", async (request, response) => {
 
 app.patch("/api/contacts/:email/role", requireAdmin, async (request, response) => {
   try {
-    const email = request.params.email.trim().toLowerCase();
+    const email = String(request.params.email || "").trim().toLowerCase();
     const { role } = contactRoleSchema.parse(request.body);
 
     if (usePostgres) {
@@ -1040,7 +1131,7 @@ app.patch("/api/contacts/:email/role", requireAdmin, async (request, response) =
 
 app.delete("/api/contacts/:email", requireAdmin, async (request, response) => {
   try {
-    const email = request.params.email.trim().toLowerCase();
+    const email = String(request.params.email || "").trim().toLowerCase();
     if (email === adminEmail.toLowerCase()) {
       response.status(400).json({ error: "The configured primary admin cannot be removed from the customer directory." });
       return;
@@ -1160,7 +1251,7 @@ app.post("/api/admin/media/upload", requireAdmin, async (request, response) => {
 
 app.delete("/api/admin/media/:id", requireAdmin, async (request, response) => {
   try {
-    const asset = await deleteMediaAssetDb(request.params.id);
+    const asset = await deleteMediaAssetDb(String(request.params.id || ""));
     if (!asset) {
       response.status(404).json({ error: "Media asset not found" });
       return;
@@ -1175,17 +1266,39 @@ app.delete("/api/admin/media/:id", requireAdmin, async (request, response) => {
 });
 
 // Stripe Checkout Session Integration
+function shopperSupport() {
+  const email=(process.env.SUPPORT_EMAIL || "").trim();
+  const shippingPolicy=(process.env.SHIPPING_POLICY_TEXT || "").trim().slice(0,5000);
+  const returnsPolicy=(process.env.RETURN_POLICY_TEXT || "").trim().slice(0,5000);
+  return {email:isEmailAddress(email)?email:"",shippingPolicy,returnsPolicy};
+}
+function supportReady() {
+  const support=shopperSupport();
+  return Boolean(support.email && support.shippingPolicy && support.returnsPolicy);
+}
+function checkoutAvailable() {
+  if (!stripe) return localDev && process.env.CHECKOUT_SIMULATOR_ENABLED === "true";
+  const isLive=(process.env.STRIPE_SECRET_KEY || "").startsWith("sk_live_") || (process.env.STRIPE_SECRET_KEY || "").startsWith("rk_live_");
+  return process.env.CHECKOUT_ENABLED==="true" && trackingSecret.length>=32 &&
+    (process.env.STRIPE_WEBHOOK_SECRET || "").startsWith("whsec_") &&
+    adminPassword.length>=12 && Boolean(adminEmail) && (!isLive || (usePostgres && supportReady()));
+}
 app.post("/api/create-checkout-session", async (request, response) => {
   try {
-    const { customerName, email, items, storefront, discountCode, shippingThreshold } = request.body;
+    const { customerName, email, items: requestedItems, storefront: requestedStore, discountCode } = request.body;
+    const storefront = typeof requestedStore === "string" && /^[a-zA-Z0-9_-]{1,40}$/.test(requestedStore) ? requestedStore : "general";
     const cleanedEmail = String(email || "").trim();
     const cleanedName = String(customerName || "Customer").trim();
 
-    if (!cleanedEmail || !Array.isArray(items) || items.length === 0) {
+    if (!isEmailAddress(cleanedEmail) || !Array.isArray(requestedItems) || requestedItems.length === 0) {
       response.status(400).json({ error: "Customer email and at least one cart item are required." });
       return;
     }
 
+    if (!checkoutAvailable()) {
+      return response.status(503).json({error:"Checkout is temporarily unavailable."});
+    }
+    const items = authoritativeCart(requestedItems, (await getProductsDb()).filter(product=>!requiresSafetyReview(product)), storefront);
     let discountPercent = 0;
     let isFreeShipping = false;
     if (discountCode === "WHEEL10" || discountCode === "WELCOME10") discountPercent = 10;
@@ -1210,6 +1323,8 @@ app.post("/api/create-checkout-session", async (request, response) => {
             name: discountPercent > 0 ? `${name} (${discountPercent}% OFF)` : name,
             metadata: {
               product_id: String(item.productId || ""),
+              catalog_name: String(item.name || ""),
+              variations: String(item.variations || "").slice(0,500),
             },
           },
         },
@@ -1219,9 +1334,8 @@ app.post("/api/create-checkout-session", async (request, response) => {
     const subtotal = lineItems.reduce((total, item) => total + item.price_data.unit_amount * item.quantity, 0);
     const tax = Math.round(subtotal * taxRate);
     
-    // Support custom free shipping threshold from active A/B testing variations
-    const thresholdToUse = shippingThreshold !== undefined ? Number(shippingThreshold) : freeShippingThreshold;
-    const shipping = (isFreeShipping || subtotal >= Math.round(thresholdToUse * 100)) ? 0 : Math.round(flatShipping * 100);
+    // Shipping and tax must come from server policy, not browser-provided totals.
+    const shipping = (isFreeShipping || subtotal >= Math.round(freeShippingThreshold * 100)) ? 0 : Math.round(flatShipping * 100);
 
     if (tax > 0) {
       lineItems.push({
@@ -1231,14 +1345,15 @@ app.post("/api/create-checkout-session", async (request, response) => {
           unit_amount: tax,
           product_data: {
             name: "Estimated sales tax",
+            metadata: {product_id:"",catalog_name:"Estimated sales tax",variations:""},
           },
         },
       });
     }
 
-    const hostHeader = request.headers.host || "localhost:5173";
-    const origin = process.env.PUBLIC_SITE_URL || `http://${hostHeader.includes("localhost") ? "localhost:5173" : hostHeader}`;
-    const appBase = "/Products4thePeople/";
+    const origin = (process.env.PUBLIC_SITE_URL || "https://products4thepeople.com").trim().replace(/\/$/, "");
+    const baseInput = (process.env.PUBLIC_APP_BASE || "/").trim();
+    const appBase = "/" + baseInput.split("/").filter(Boolean).map(encodeURIComponent).join("/") + (baseInput.split("/").filter(Boolean).length ? "/" : "");
     const successUrl = `${origin}${appBase}?checkout=success&session_id={CHECKOUT_SESSION_ID}#${storefront || "general"}`;
     const cancelUrl = `${origin}${appBase}?checkout=cancelled#checkout`;
 
@@ -1294,6 +1409,7 @@ app.post("/api/create-checkout-session", async (request, response) => {
         },
       ],
       metadata: {
+        p4tp_checkout: "1",
         customer_name: cleanedName,
         storefront: String(storefront || "general"),
         subtotal_cents: String(subtotal),
@@ -1307,8 +1423,8 @@ app.post("/api/create-checkout-session", async (request, response) => {
 
     response.json({ id: session.id, url: session.url });
   } catch (stripeError) {
-    const message = stripeError instanceof Error ? stripeError.message : "Stripe execution failed";
-    response.status(500).json({ error: message });
+    if (stripeError instanceof CheckoutValidationError) return response.status(409).json({error:stripeError.message});
+    response.status(500).json({ error: "Checkout could not be started. Please try again later." });
   }
 });
 
@@ -1324,7 +1440,8 @@ app.get("/api/checkout-session", async (request, response) => {
   if (mockSession) {
     response.json({
       id: mockSession.id,
-      paymentStatus: mockSession.paymentStatus,
+      paymentStatus: "pending",
+      simulated: true,
       status: mockSession.status,
       customerEmail: mockSession.customerEmail,
     });
@@ -1340,7 +1457,8 @@ app.get("/api/checkout-session", async (request, response) => {
     const session = await stripe.checkout.sessions.retrieve(sessionId);
     response.json({
       id: session.id,
-      paymentStatus: session.payment_status,
+      paymentStatus: session.livemode ? session.payment_status : "pending",
+      testMode: !session.livemode,
       status: session.status,
       customerEmail: session.customer_details?.email || session.customer_email,
     });
@@ -1374,7 +1492,7 @@ app.post("/api/admin/product-research/opportunities", requireAdmin, async (reque
 
 app.get("/api/admin/product-research/opportunities/:id", requireAdmin, async (request, response) => {
   try {
-    const id = request.params.id;
+    const id = String(request.params.id || "");
     const opportunity = await getOpportunityByIdDb(id);
     if (!opportunity) {
       response.status(404).json({ error: "Opportunity not found" });
@@ -1442,7 +1560,7 @@ app.post("/api/admin/product-research/competitors", requireAdmin, async (request
 
 app.patch("/api/admin/product-research/opportunities/:id", requireAdmin, async (request, response) => {
   try {
-    const id = request.params.id;
+    const id = String(request.params.id || "");
     const opp = await getOpportunityByIdDb(id);
     if (!opp) {
       response.status(404).json({ error: "Opportunity not found" });
@@ -1856,7 +1974,7 @@ app.post("/api/admin/product-research/import-aliexpress", requireAdmin, async (r
       started_at: new Date().toISOString(),
       completed_at: null,
       error_message: null,
-      import_payload: { opportunityId }
+      import_payload: { opportunityId } as Record<string,unknown>
     };
     await upsertImportJobDb(job);
 
@@ -1875,23 +1993,11 @@ app.post("/api/admin/product-research/import-aliexpress", requireAdmin, async (r
         count++;
       }
 
-      const priceMin = Number(supplier.price_min || 5);
-      const priceMax = Number(supplier.price_max || 8);
-      const shipping = Number(supplier.shipping_cost || 0);
-
-      const costMin = priceMin;
-      const costMax = priceMax;
-      const shippingMin = shipping;
-      const shippingMax = shipping;
-
-      const retailMin = Math.round((costMax + shippingMax) * 3);
-      const retailMax = Math.round(retailMin * 1.5);
-      const marginEst = `${Math.round(((retailMin - (costMax + shippingMax)) / retailMin) * 100)}%`;
-
-      const images = Array.isArray(supplier.images) 
-        ? supplier.images 
-        : (typeof supplier.images === 'string' ? JSON.parse(supplier.images) : ["https://images.unsplash.com/photo-1607083206968-13611e3d76db"]);
-
+      // Merchant must verify exact supplier quote and stock. Do not transfer
+      // synthetic research estimates or unlicensed source pictures into a listing.
+      const costMin=0,costMax=0,shippingMin=0,shippingMax=0,retailMin=0,retailMax=0;
+      const marginEst="TBD - verify supplier quote";
+      const images:string[]=[];
       const newProduct = {
         id: uniqueSlug,
         name,
@@ -1908,10 +2014,11 @@ app.post("/api/admin/product-research/import-aliexpress", requireAdmin, async (r
         aliexpressSearchUrl: supplier.product_url || "",
         contentAngle: opportunity ? `Premium ${opportunity.name} to fill gap in ${niche}. Suggested bundle: ${opportunity.name} Starter Kit. Review compliance notes before publishing.` : "Premium supplier dropship solution. Review supplier data, claims, and images before publishing.",
         status: "Review" as const,
-        inventory: 100,
+        inventory: 0,
+        sourcingReviewRequired:true,
         images,
         seoTitle: `${name} | Premium ${niche} Product`,
-        seoDescription: `Order the high-quality ${name} online today. Enjoy fast shipping and direct tracking on our storefront.`,
+        seoDescription: `Review the exact specifications of ${name} before publication.`,
         researchOpportunityId: opportunityId || undefined,
         researchImportJobId: jobId,
         createdAt: new Date().toISOString(),
@@ -2101,7 +2208,7 @@ const createExperimentSchema = z.object({
   confidence_threshold: z.number().int().min(0).max(100),
   variants: z.array(z.object({
     name: z.string().min(1),
-    changes: z.record(z.any()),
+    changes: z.record(z.string(),z.any()),
     is_control: z.boolean()
   })).min(2)
 });
@@ -2642,7 +2749,7 @@ ${ctaCopy(ctaStyle, product.name, productUrl)}
 
 app.post("/api/admin/articles/:id/improve", requireAdmin, async (request, response) => {
   try {
-    const art = await getArticleByIdDb(request.params.id);
+    const art = await getArticleByIdDb(String(request.params.id || ""));
     if (!art) {
       response.status(404).json({ error: "Article not found" });
       return;
@@ -2680,7 +2787,7 @@ app.post("/api/admin/articles/:id/improve", requireAdmin, async (request, respon
 
 app.patch("/api/admin/articles/:id", requireAdmin, async (request, response) => {
   try {
-    const art = await getArticleByIdDb(request.params.id);
+    const art = await getArticleByIdDb(String(request.params.id || ""));
     if (!art) {
       response.status(404).json({ error: "Article not found" });
       return;
@@ -2709,7 +2816,7 @@ app.patch("/api/admin/articles/:id", requireAdmin, async (request, response) => 
 
 app.delete("/api/admin/articles/:id", requireAdmin, async (request, response) => {
   try {
-    await deleteArticleDb(request.params.id);
+    await deleteArticleDb(String(request.params.id || ""));
     response.json({ success: true, message: "Article deleted successfully" });
   } catch (error: any) {
     response.status(500).json({ error: error.message });
@@ -2773,7 +2880,7 @@ app.post("/api/admin/kb", requireAdmin, async (request, response) => {
 
 app.patch("/api/admin/kb/:id", requireAdmin, async (request, response) => {
   try {
-    const kb = await getKbArticleByIdDb(request.params.id);
+    const kb = await getKbArticleByIdDb(String(request.params.id || ""));
     if (!kb) {
       response.status(404).json({ error: "KB article not found" });
       return;
@@ -2845,7 +2952,7 @@ app.post("/api/admin/seo-pages", requireAdmin, async (request, response) => {
 
 app.patch("/api/admin/seo-pages/:id", requireAdmin, async (request, response) => {
   try {
-    const page = await getSeoPageByIdDb(request.params.id);
+    const page = await getSeoPageByIdDb(String(request.params.id || ""));
     if (!page) {
       response.status(404).json({ error: "SEO page not found" });
       return;
@@ -2982,77 +3089,80 @@ app.post("/api/admin/seo-pages/generate-bulk", requireAdmin, async (request, res
   }
 });
 
-// Dynamic XML Sitemap Endpoint
+// Search discovery endpoints: explicitly enabled only after the owner reviews
+// product images, factual descriptions, fulfillment and checkout in staging.
+async function discoverySnapshot() {
+  if (process.env.DISCOVERY_ENABLED !== "true" || !process.env.DISCOVERY_CATALOG_FILE) return null;
+  // Never publish a local fallback catalog if production PostgreSQL is configured
+  // but unavailable. A local fixture can be enabled explicitly for staging.
+  if (!usePostgres && process.env.DISCOVERY_ALLOW_LOCAL_DB !== "true") throw new Error("Authoritative catalog unavailable");
+  if (process.env.DISCOVERY_ALLOW_LOCAL_DB !== "true" && (!stripe || !checkoutAvailable())) throw new Error("Checkout unavailable");
+  const config = parseDiscoveryConfig(JSON.parse(fs.readFileSync(process.env.DISCOVERY_CATALOG_FILE, "utf8")));
+  const items = buildDiscoveryItems(await getProductsDb(), config);
+  return { config, items };
+}
+function discoveryUnavailable(response: express.Response) {
+  response.set("Cache-Control", "no-store").set("Retry-After","300");
+  return response.status(503).type("text/plain").send("Product discovery is temporarily unavailable.");
+}
+app.get("/robots.txt", (_request, response) => {
+  const origin = "https://products4thepeople.com";
+  response.type("text/plain").send([
+    "User-agent: *","Allow: /","Disallow: /api/","Disallow: /admin/",
+    "Disallow: /checkout/","Disallow: /draft-concepts/","", "Sitemap: " + origin + "/sitemap.xml",""
+  ].join("\n"));
+});
 app.get("/sitemap.xml", async (_request, response) => {
   try {
-    const products = await getProductsDb();
-    const articles = await getArticlesDb();
-    const seoPages = await getSeoPagesDb();
-    const kbArticles = await getKbArticlesDb();
-
-    let xml = `<?xml version="1.0" encoding="UTF-8"?>\n`;
-    xml += `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n`;
-
-    // Home URL
-    xml += `  <url>\n`;
-    xml += `    <loc>https://products4thepeople.com/</loc>\n`;
-    xml += `    <changefreq>daily</changefreq>\n`;
-    xml += `    <priority>1.0</priority>\n`;
-    xml += `  </url>\n`;
-
-    // Niches
-    const niches = ["beauty", "pets", "home", "fitness"];
-    for (const n of niches) {
-      xml += `  <url>\n`;
-      xml += `    <loc>https://products4thepeople.com/#${n}</loc>\n`;
-      xml += `    <changefreq>weekly</changefreq>\n`;
-      xml += `    <priority>0.8</priority>\n`;
-      xml += `  </url>\n`;
+    const snapshot = await discoverySnapshot();
+    if (!snapshot) {
+      // Root is the only confirmed crawlable page before owner enables discovery.
+      return response.type("application/xml").set("Cache-Control","no-store").send('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://products4thepeople.com/</loc></url></urlset>');
     }
-
-    // Products
-    for (const p of products) {
-      xml += `  <url>\n`;
-      xml += `    <loc>https://products4thepeople.com/#product/${p.id}</loc>\n`;
-      xml += `    <changefreq>weekly</changefreq>\n`;
-      xml += `    <priority>0.7</priority>\n`;
-      xml += `  </url>\n`;
-    }
-
-    // Articles (Published only)
-    const publishedArticles = articles.filter((a: any) => a.status === "published");
-    for (const a of publishedArticles) {
-      xml += `  <url>\n`;
-      xml += `    <loc>https://products4thepeople.com/#blog/${a.slug}</loc>\n`;
-      xml += `    <changefreq>weekly</changefreq>\n`;
-      xml += `    <priority>0.6</priority>\n`;
-      xml += `  </url>\n`;
-    }
-
-    // Programmatic Pages (Published only; legacy pages without status remain visible)
-    const publishedSeoPages = seoPages.filter((page: any) => !page.status || page.status === "published");
-    for (const page of publishedSeoPages) {
-      xml += `  <url>\n`;
-      xml += `    <loc>https://products4thepeople.com/#c/${page.slug}</loc>\n`;
-      xml += `    <changefreq>weekly</changefreq>\n`;
-      xml += `    <priority>0.6</priority>\n`;
-      xml += `  </url>\n`;
-    }
-
-    // Help center
-    xml += `  <url>\n`;
-    xml += `    <loc>https://products4thepeople.com/#kb</loc>\n`;
-    xml += `    <changefreq>monthly</changefreq>\n`;
-    xml += `    <priority>0.4</priority>\n`;
-    xml += `  </url>\n`;
-
-    xml += `</urlset>`;
-
-    response.header("Content-Type", "application/xml");
-    response.status(200).send(xml);
-  } catch (error: any) {
-    response.status(500).send(`<error>${error.message}</error>`);
-  }
+    response.type("application/xml").set("Cache-Control","no-store").send(toSitemap(snapshot.items, snapshot.config.origin, supportReady()));
+  } catch { discoveryUnavailable(response); }
+});
+app.get("/api/discovery/status", async (_request, response) => {
+  try {
+    const snapshot = await discoverySnapshot();
+    response.set("Cache-Control","no-store").json({ enabled: Boolean(snapshot), productIds: snapshot?.items.map(item=>item.item_id) || [], checkoutAvailable: checkoutAvailable(), pricingPolicy: { freeShippingThreshold, flatShipping, taxRate }, support:shopperSupport() });
+  } catch { response.status(503).json({enabled:false, productIds:[]}); }
+});
+app.get("/help", (_request,response)=>{
+  const support=shopperSupport();
+  const e=escapeDiscoveryHtml;
+  response.type("html").set("Cache-Control","no-store").send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Help, delivery and returns | Products4ThePeople</title><meta name="description" content="Contact Products4ThePeople and review available delivery and return details."><link rel="canonical" href="https://products4thepeople.com/help"><style>body{font:16px system-ui;line-height:1.6;max-width:760px;margin:40px auto;padding:0 20px;color:#17231f}a{color:#176c61}p{white-space:pre-wrap}</style></head><body><header><a href="/">Return to store</a></header><main><h1>Help and order support</h1><h2>Contact</h2><p>${support.email?`<a href="mailto:${e(support.email)}">${e(support.email)}</a>`:"The owner is setting up the support mailbox. Paid checkout should remain unavailable until published."}</p><h2>Delivery</h2><p>${e(support.shippingPolicy||"Delivery terms are being confirmed. Do not place an order before terms are published.")}</p><h2>Returns</h2><p>${e(support.returnsPolicy||"Return terms are being confirmed. Do not place an order before terms are published.")}</p><h2>Track your order</h2><p>Use the secure link from your confirmation email. Order codes alone do not expose personal information.</p></main></body></html>`);
+});
+app.get("/catalog", async (_request, response) => {
+  try {
+    const snapshot = await discoverySnapshot();
+    if (!snapshot) return response.status(404).type("text/plain").send("Product catalog is not published yet.");
+    response.type("html").set("Cache-Control","no-store").send(renderCatalogPage(snapshot.items, snapshot.config.origin));
+  } catch { discoveryUnavailable(response); }
+});
+app.get("/products/:id", async (request, response) => {
+  try {
+    const snapshot = await discoverySnapshot();
+    if (!snapshot) return response.status(404).type("text/plain").send("Product not found.");
+    const item = snapshot.items.find(row => row.item_id === request.params.id);
+    if (!item) return response.status(404).type("text/plain").send("Product not found.");
+    response.type("html").set("Cache-Control","no-store").send(renderProductPage(item, snapshot.config.origin));
+  } catch { discoveryUnavailable(response); }
+});
+app.get("/feeds/chatgpt.jsonl", async (_request, response) => {
+  try {
+    const snapshot = await discoverySnapshot();
+    // No empty successful feed on outage or incomplete setup: prevent accidental removals.
+    if (!snapshot || snapshot.items.length === 0) return discoveryUnavailable(response);
+    response.type("application/x-ndjson").set("Cache-Control","no-store").send(toChatGptFeed(snapshot.items));
+  } catch { discoveryUnavailable(response); }
+});
+app.get("/feeds/google.xml", async (_request, response) => {
+  try {
+    const snapshot = await discoverySnapshot();
+    if (!snapshot || snapshot.items.length === 0) return discoveryUnavailable(response);
+    response.type("application/xml").set("Cache-Control","no-store").send(toGoogleFeed(snapshot.items, snapshot.config.origin));
+  } catch { discoveryUnavailable(response); }
 });
 
 // Conversion & Analytics Trackers
@@ -3216,7 +3326,7 @@ app.post("/api/admin/experiments/run-simulation", requireAdmin, async (request, 
 
 app.post("/api/admin/experiments/:id/promote", requireAdmin, async (request, response) => {
   try {
-    const { id } = request.params;
+    const id = String(request.params.id || "");
     const { variantId } = z.object({ variantId: z.string() }).parse(request.body);
 
     const exp = await getExperimentByIdDb(id);
@@ -3258,7 +3368,7 @@ app.post("/api/admin/experiments/:id/promote", requireAdmin, async (request, res
 
 app.post("/api/admin/experiments/:id/track", async (request, response) => {
   try {
-    const { id } = request.params;
+    const id = String(request.params.id || "");
     const { action, variantId, revenue } = z.object({
       action: z.enum(["visitor", "add_to_cart", "checkout", "purchase", "email_capture"]),
       variantId: z.string(),
@@ -3378,7 +3488,7 @@ app.post("/api/admin/experiments", requireAdmin, async (request, response) => {
 
 app.get("/api/admin/experiments/:id", requireAdmin, async (request, response) => {
   try {
-    const { id } = request.params;
+    const id = String(request.params.id || "");
     const experiment = await getExperimentByIdDb(id);
     if (!experiment) {
       response.status(404).json({ error: "Experiment not found" });
@@ -3398,7 +3508,7 @@ app.get("/api/admin/experiments/:id", requireAdmin, async (request, response) =>
 
 app.patch("/api/admin/experiments/:id", requireAdmin, async (request, response) => {
   try {
-    const { id } = request.params;
+    const id = String(request.params.id || "");
     const exp = await getExperimentByIdDb(id);
     if (!exp) {
       response.status(404).json({ error: "Experiment not found" });
@@ -3447,7 +3557,7 @@ app.post("/api/import/aliexpress", requireAdmin, async (request, response) => {
   const haystack = name.toLowerCase();
 
   let niche = "Beauty";
-  let subdomain = "beauty" as const;
+  let subdomain: string = "beauty";
   let category = "Beauty Tools";
   let contentAngle = "Premium quality skincare essential";
 
@@ -3502,54 +3612,10 @@ app.post("/api/import/aliexpress", requireAdmin, async (request, response) => {
     contentAngle = "Premium recovery and home workout essential";
   }
 
-  const costMin = Math.round((2 + Math.random() * 8) * 100) / 100;
-  const costMax = Math.round((costMin + 2 + Math.random() * 6) * 100) / 100;
-  const shippingMin = Math.round((2 + Math.random() * 2) * 100) / 100;
-  const shippingMax = Math.round((shippingMin + 1 + Math.random() * 2) * 100) / 100;
-  const retailMin = Math.round((costMax + shippingMax) * 3);
-  const retailMax = Math.round(retailMin * 1.5);
-  const marginEst = `${Math.round(((retailMin - (costMax + shippingMax)) / retailMin) * 100)}%`;
-
-  const imageMap: Record<string, string[]> = {
-    "Hair Care": [
-      "https://images.unsplash.com/photo-1522337660859-02fbefca4702",
-      "https://images.unsplash.com/photo-1562322140-8baeececf3df"
-    ],
-    "LED Therapy": [
-      "https://images.unsplash.com/photo-1570172619644-dfd03ed5d881",
-      "https://images.unsplash.com/photo-1512496015851-a90fb38ba796"
-    ],
-    "Cleansing Tools": [
-      "https://images.unsplash.com/photo-1556228720-195a672e8a03",
-      "https://images.unsplash.com/photo-1522335789203-aabd1fc54bc9"
-    ],
-    "Skin Refresh": [
-      "https://images.unsplash.com/photo-1556228578-8c89e6adf883",
-      "https://images.unsplash.com/photo-1608248543803-ba4f8c70ae0b"
-    ],
-    "Travel & Cleanup": [
-      "https://images.unsplash.com/photo-1601758124510-52d02ddb7cbd",
-      "https://images.unsplash.com/photo-1548199973-03cce0bbc87b"
-    ],
-    "Comfort & Enrichment": [
-      "https://images.unsplash.com/photo-1534361960057-19889db9621e",
-      "https://images.unsplash.com/photo-1583511655857-d19b40a7a54e"
-    ],
-    "Home Essentials": [
-      "https://images.unsplash.com/photo-1513694203232-719a280e022f",
-      "https://images.unsplash.com/photo-1556228453-efd6c1ff04f6"
-    ],
-    "Fitness Gear": [
-      "https://images.unsplash.com/photo-1517836357463-d25dfeac3438",
-      "https://images.unsplash.com/photo-1571019613454-1cb2f99b2d8b"
-    ]
-  };
-
-  const images = imageMap[category] || [
-    "https://images.unsplash.com/photo-1607083206968-13611e3d76db",
-    "https://images.unsplash.com/photo-1472851294608-062f824d29cc"
-  ];
-
+  // The URL alone does not verify exact SKU costs, stock, photo rights or delivery.
+  const costMin=0,costMax=0,shippingMin=0,shippingMax=0,retailMin=0,retailMax=0;
+  const marginEst="TBD - verify supplier quote";
+  const images:string[]=[];
   response.json({
     product: {
       id: name.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
@@ -3566,11 +3632,12 @@ app.post("/api/import/aliexpress", requireAdmin, async (request, response) => {
       priority: 99,
       aliexpressSearchUrl: url,
       contentAngle,
-      status: "Draft",
-      inventory: 150,
+      status: "Review",
+      inventory: 0,
+      sourcingReviewRequired:true,
       images,
       seoTitle: `${name} | Premium Dropship Solution`,
-      seoDescription: `${name}: ${contentAngle}. High quality construction with fast shipping.`,
+      seoDescription: `Review the exact specifications of ${name} before publication.`,
     }
   });
 });
@@ -3586,7 +3653,7 @@ app.get("/api/medusa/health", requireAdmin, async (_request, response) => {
     });
   } catch (error) {
     // Graceful fallback: if real Medusa is offline but user connects to mock path, return mock active state
-    if (medusaUrl.includes("mock-medusa")) {
+    if (process.env.MEDUSA_SIMULATOR_ENABLED === "true" && medusaUrl.includes("mock-medusa")) {
       response.json({ ok: true, medusaUrl, status: 200, simulated: true });
     } else {
       response.status(502).json({ error: "Medusa is offline. Tip: Click 'Connect to Simulator' to test with the mock backend!" });
@@ -3597,7 +3664,7 @@ app.get("/api/medusa/health", requireAdmin, async (_request, response) => {
 app.get("/api/medusa/products", requireAdmin, async (_request, response) => {
   const medusaUrl = getMedusaUrl();
   try {
-    const medusaResponse = await fetch(`${medusaUrl}/admin/products?limit=100`, {
+    const medusaResponse = await fetch(`${medusaUrl}/admin/products?limit=100&fields=id,title,subtitle,description,status,handle,metadata,*variants,*images`, {
       headers: medusaHeaders(),
     });
 
@@ -3610,6 +3677,14 @@ app.get("/api/medusa/products", requireAdmin, async (_request, response) => {
   } catch (error) {
     response.status(502).json({ error: "Medusa is offline. Check backend configuration." });
   }
+});
+
+app.get("/api/medusa/orders", requireAdmin, async (_request,response) => {
+  try {
+    const medusaResponse=await fetch(`${getMedusaUrl()}/admin/orders?limit=100&fields=id,email,status,display_id,created_at,total,subtotal,currency_code,shipping_address,*items`, {headers:medusaHeaders(), signal:AbortSignal.timeout(15000)});
+    if(!medusaResponse.ok) return response.status(502).json({error:"Medusa order fetch unavailable."});
+    response.set("Cache-Control","no-store").json(await medusaResponse.json());
+  } catch { response.status(502).json({error:"Medusa is offline. Check the server configuration."}); }
 });
 
 // GET /api/mock-checkout serves a highly polished Stripe Checkout Simulation page
@@ -4271,7 +4346,7 @@ app.get("/api/settings/config", requireAdmin, (_request, response) => {
   const stripeKey = process.env.STRIPE_SECRET_KEY || "";
   const openAiKey = process.env.OPENAI_API_KEY || "";
   const databaseUrlValue = process.env.DATABASE_URL || "";
-  const adminPasswordValue = process.env.VITE_ADMIN_PASSWORD || process.env.ADMIN_PASSWORD || "";
+  const adminPasswordValue = adminPassword;
   const maskSecret = (value: string, prefix = "") => {
     if (!value) return "";
     return `${prefix || "****"}...${value.slice(-4)}`;
@@ -4297,8 +4372,8 @@ app.get("/api/settings/config", requireAdmin, (_request, response) => {
     hasGoogleClientId: Boolean(process.env.VITE_GOOGLE_CLIENT_ID),
     openAiApiKey: maskSecret(openAiKey, openAiKey.startsWith("sk-") ? "sk" : ""),
     hasOpenAiApiKey: Boolean(openAiKey),
-    adminEmail: process.env.VITE_ADMIN_EMAIL || process.env.ADMIN_EMAIL || adminEmail,
-    adminPassword: maskSecret(adminPasswordValue),
+    adminEmail,
+    adminPassword: "",
     hasCustomAdminPassword: Boolean(adminPasswordValue && adminPasswordValue !== "change-this-password"),
     publicSiteUrl: process.env.PUBLIC_SITE_URL || "",
     publicAppBase: process.env.PUBLIC_APP_BASE || "",
@@ -4406,10 +4481,8 @@ app.post("/api/settings/config", requireAdmin, async (request, response) => {
     updatePlainValue("DATABASE_URL", nextDatabaseUrl);
     updatePlainValue("VITE_GOOGLE_CLIENT_ID", googleClientId);
     updatePlainValue("OPENAI_API_KEY", openAiApiKey);
-    updatePlainValue("VITE_ADMIN_EMAIL", nextAdminEmail);
-    updatePlainValue("ADMIN_EMAIL", nextAdminEmail);
-    updatePlainValue("VITE_ADMIN_PASSWORD", nextAdminPassword);
-    updatePlainValue("ADMIN_PASSWORD", nextAdminPassword);
+    // Owner rotates ADMIN_EMAIL and ADMIN_PASSWORD directly on hosting, then restarts API.
+    // Never save admin credentials from a browser settings form or a VITE_* variable.
     updatePlainValue("PUBLIC_SITE_URL", publicSiteUrl);
     updatePlainValue("PUBLIC_APP_BASE", publicAppBase);
     updatePlainValue("SMS_NOTIFY_ENABLED", nextSmsNotifyEnabled);
@@ -4446,15 +4519,13 @@ app.post("/api/settings/config", requireAdmin, async (request, response) => {
     const cleanMedusaKey = String(medusaAdminApiKey || "").trim();
     if (!isMaskedValue(cleanMedusaKey)) {
       updateOrAdd("MEDUSA_ADMIN_API_KEY", cleanMedusaKey);
-      updateOrAdd("VITE_MEDUSA_ADMIN_API_KEY", cleanMedusaKey);
       process.env.MEDUSA_ADMIN_API_KEY = cleanMedusaKey;
-      process.env.VITE_MEDUSA_ADMIN_API_KEY = cleanMedusaKey;
     }
 
     console.log("[CONFIG] Medusa configurations updated successfully.");
 
     // Write updated lines back to .env
-    fs.writeFileSync(envFile, lines.join("\n"), "utf-8");
+    fs.writeFileSync(envFile, lines.filter(line=>!/^\s*VITE_(?:ADMIN_PASSWORD|MEDUSA_ADMIN_API_KEY)=/.test(line)).join("\n"), {encoding:"utf-8",mode:0o600});
 
     response.json({
       ok: true,
@@ -4468,22 +4539,25 @@ app.post("/api/settings/config", requireAdmin, async (request, response) => {
 // GET /api/orders/:id retrieves a specific order (for public order tracking timeline)
 app.get("/api/orders/:id", async (request, response) => {
   try {
+    const id=String(request.params.id);
+    const admin=isAdminRequest(request);
+    if(!admin && !verifyTrackingToken(id,request.header("X-Order-Tracking-Token"),trackingSecret)) return response.status(404).json({error:"Order not found. Use the secure link in your confirmation email."});
     const orders = await getOrdersDb();
     const order = orders.find((o: any) => o.id === request.params.id);
     if (!order) {
       response.status(404).json({ error: "Order not found" });
       return;
     }
-    response.json({ order });
+    response.set("Cache-Control","no-store").json({order:admin ? order : publicTrackingView(order)});
   } catch (error) {
-    response.status(500).json({ error: error instanceof Error ? error.message : "Failed to fetch order details" });
+    response.status(500).json({ error: "Failed to fetch order details" });
   }
 });
 
 // GET /api/orders/customer/:email retrieves order history for a customer
-app.get("/api/orders/customer/:email", async (request, response) => {
+app.get("/api/orders/customer/:email", requireAdmin, async (request, response) => {
   try {
-    const email = request.params.email.trim().toLowerCase();
+    const email = String(request.params.email || "").trim().toLowerCase();
     const orders = await getOrdersDb();
     const matched = orders.filter((o: any) => o.email.toLowerCase() === email);
     response.json({ orders: matched });
@@ -4493,9 +4567,9 @@ app.get("/api/orders/customer/:email", async (request, response) => {
 });
 
 // GET /api/customers/:email/profile fetches preferences and saved carts
-app.get("/api/customers/:email/profile", async (request, response) => {
+app.get("/api/customers/:email/profile", requireAdmin, async (request, response) => {
   try {
-    const email = request.params.email.trim().toLowerCase();
+    const email = String(request.params.email || "").trim().toLowerCase();
     if (usePostgres) {
       const result = await pool.query("select payload from contacts where email = $1", [email]);
       if (result.rowCount > 0) {
@@ -4514,9 +4588,9 @@ app.get("/api/customers/:email/profile", async (request, response) => {
 });
 
 // POST /api/customers/:email/profile saves preferences and carts
-app.post("/api/customers/:email/profile", async (request, response) => {
+app.post("/api/customers/:email/profile", requireAdmin, async (request, response) => {
   try {
-    const email = request.params.email.trim().toLowerCase();
+    const email = String(request.params.email || "").trim().toLowerCase();
     const { preferences, savedCart, name } = request.body;
 
     if (usePostgres) {
@@ -4575,17 +4649,31 @@ app.use((error: unknown, _request: express.Request, response: express.Response, 
   response.status(500).json({ error: message });
 });
 
-// Serve static frontend assets from dist folder in production
-const distPath = path.resolve("dist");
-app.use(express.static(distPath));
-
-// Fallback all other GET requests to index.html for React SPA routing
-app.get("*all", (request, response, next) => {
-  if (request.path.startsWith("/api") || (request.headers.accept && !request.headers.accept.includes("text/html"))) {
-    next();
-    return;
-  }
-  response.sendFile(path.join(distPath, "index.html"));
+// Serve the actual homepage and a minimal server-rendered discovery directory
+// in the initial HTML. React replaces the same container for interactive shopping.
+// Never show draft/offline products in server-rendered content.
+const distPath=path.resolve("dist");
+app.get("/",async (_request,response) => {
+  try {
+    let html=fs.readFileSync(path.join(distPath,"index.html"),"utf8");
+    try {
+      const snapshot=await discoverySnapshot();
+      if(snapshot && snapshot.items.length) {
+        const escape=escapeDiscoveryHtml;
+        const links='<section><h2>Reviewed products</h2><p><a href="/catalog">Browse the catalog</a></p><ul>'+snapshot.items.slice(0,100).map(item=>`<li><a href="${escape(item.url)}">${escape(item.title)}</a> · $${escape(item.price.split(" ")[0])} · ${item.availability==="in_stock"?"In stock":"Out of stock"}</li>`).join("")+"</ul></section>";
+        html=html.replace("<!-- APPROVED_DISCOVERY_LINKS -->",links);
+      }
+    } catch { /* If catalog is unavailable, keep the root shell honest and do not render stale offers. */ }
+    response.type("html").set("Cache-Control","no-store").send(html);
+  } catch { response.status(503).type("text/plain").send("Storefront temporarily unavailable."); }
+});
+app.use(express.static(distPath,{index:false}));
+// The legacy application base is a single known path. Unknown paths must be real 404s.
+app.get("*all", (request,response) => {
+  const configured=(process.env.PUBLIC_APP_BASE || "/").replace(/\/$/,"");
+  const legacy=[configured,configured+"/","/Products4thePeople","/Products4thePeople/"].filter(Boolean);
+  if(legacy.includes(request.path) && request.path!=="/") return response.redirect(308,"/"+(request.url.includes("?")?"?"+request.url.split("?").slice(1).join("?"):""));
+  response.status(404).set("X-Robots-Tag","noindex").type("html").send('<!doctype html><html lang="en"><title>Page not found</title><meta name="viewport" content="width=device-width, initial-scale=1"><main><h1>Page not found</h1><p><a href="/">Return to Products4ThePeople</a></p></main></html>');
 });
 
 // Database Abstraction & SQL Helpers
@@ -5347,6 +5435,59 @@ async function getOrdersDb() {
   }
 }
 
+async function insertCheckoutOrderOnceDb(order: any, live: boolean) {
+  if(live && !usePostgres) throw new Error("Authoritative database required for live payments");
+  if(!usePostgres) {
+    const db=readDb();
+    if(db.orders[order.id]) return {order:db.orders[order.id],created:false};
+    // Isolated test database: no paid sales, no inventory decrement, no actual notifications.
+    const saved={...order,inventoryState:"test"};
+    db.orders[order.id]=saved;
+    writeDb(db);
+    return {order:saved,created:true};
+  }
+  const client=await pool.connect();
+  try {
+    await client.query("begin");
+    const inserted=await client.query(
+      `insert into orders (id,customer_email,subtotal,status,created_at,payload)
+       values ($1,$2,$3,$4,$5,$6) on conflict (id) do nothing returning id`,
+      [order.id,order.email,order.subtotal,order.status,order.createdAt,order]
+    );
+    if(!inserted.rowCount){
+      const prior=await client.query("select payload from orders where id=$1",[order.id]);
+      await client.query("commit");
+      return {order:prior.rows[0].payload,created:false};
+    }
+    let inventoryState=live?"settled":"test";
+    if(live) {
+      const quantities=new Map<string,number>();
+      for(const line of order.items) quantities.set(line.productId,(quantities.get(line.productId)||0)+line.quantity);
+      const ids=[...quantities.keys()].sort();
+      const products=await client.query("select id,inventory from products where id=any($1::text[]) order by id for update",[ids]);
+      const sufficient=products.rows.length===ids.length && products.rows.every(row=>Number(row.inventory)>=(quantities.get(row.id)||0));
+      if(sufficient) {
+        for(const [id,quantity] of quantities) await client.query(
+          `update products set inventory=inventory-$2,
+            payload=jsonb_set(payload,'{inventory}',to_jsonb((inventory-$2)::numeric)),updated_at=now() where id=$1`, [id,quantity]
+        );
+      } else inventoryState="shortage-review";
+      // Do not auto-fulfill a paid order for which stock changed after checkout.
+      const previousContact=await client.query("select payload from contacts where email=$1",[order.email]);
+      const contactPayload={...(previousContact.rows[0]?.payload||{}),email:order.email,customerName:order.customerName,address:order.address,lastOrderId:order.id};
+      await client.query(`insert into contacts (email,customer_name,address,last_order_id,payload) values ($1,$2,$3,$4,$5)
+        on conflict (email) do update set customer_name=excluded.customer_name,address=excluded.address,
+        last_order_id=excluded.last_order_id,payload=excluded.payload,updated_at=now()`,
+        [order.email,order.customerName,order.address,order.id,contactPayload]);
+    }
+    const saved={...order,inventoryState};
+    await client.query("update orders set payload=$2 where id=$1",[order.id,saved]);
+    await client.query("commit");
+    return {order:saved,created:true};
+  } catch(error) {
+    await client.query("rollback");throw error;
+  } finally { client.release(); }
+}
 async function upsertOrderDb(order: any) {
   if (usePostgres) {
     const client = await pool.connect();
@@ -5747,11 +5888,12 @@ async function startServer() {
     try {
       const client = await pool.connect();
       client.release();
+      await migrate();
       usePostgres = true;
       console.log("PostgreSQL database connected successfully. Active mode: Postgres database.");
-      await migrate();
     } catch (error) {
-      console.warn("Failed to connect to PostgreSQL database. Falling back to local file-based database store (server/db.json). Error:", error instanceof Error ? error.message : error);
+      usePostgres = false;
+      console.warn("Configured PostgreSQL unavailable; commerce API operations disabled. Error:", error instanceof Error ? error.message : error);
     }
   } else {
     console.log("DATABASE_URL is not set. Using local file-based database store (server/db.json).");

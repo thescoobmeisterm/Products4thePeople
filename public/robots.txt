@@ -1,0 +1,7 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+Disallow: /admin/
+Disallow: /checkout/
+Disallow: /draft-concepts/
+Sitemap: https://products4thepeople.com/sitemap.xml
