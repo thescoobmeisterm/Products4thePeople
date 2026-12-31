@@ -10,6 +10,11 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## v1.28.0 - 2026-12-30
+
+### Added
+- Per-customer shipping quotes from the AliExpress Dropshipping API (`aliexpress.ds.freight.query`) via `POST /api/shipping/quote`, with signed quote tokens bound to cart and state, optional markup, and automatic flat-rate fallback. Products gain `aliexpressProductId` and `aliexpressSkuId`. Needs `ALIEXPRESS_APP_KEY/SECRET/ACCESS_TOKEN`; storefront cart UI still to be wired.
+
 ## v1.27.0 - 2026-12-30
 
 ### Added

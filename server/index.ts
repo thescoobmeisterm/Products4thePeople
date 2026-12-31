@@ -10,6 +10,7 @@ import crypto from "node:crypto";
 import { requiresSafetyReview } from "../src/lib/catalogCopy.ts";
 import { parseAgentKeys, authenticateAgent, prepareAgentProduct, decodeAgentImage, AgentProductError, AGENT_PRODUCT_EXAMPLE, AGENT_RULES } from "./agent-api.ts";
 import { authoritativeCart, CheckoutValidationError } from "./checkout-safety.ts";
+import { aliConfigFromEnv, quoteCartShipping, cartFingerprint, signQuoteToken, verifyQuoteToken } from "./aliexpress-shipping.ts";
 import { explicitTaxRate, shortageHold, shortageMessage, safeUploadLimit } from "./launch-hardening.ts";
 import { createAdminAuth, readCookie, originAllowed, trackingToken, verifyTrackingToken, publicTrackingView } from "./admin-auth.ts";
 import { escapeHtml as escapeDiscoveryHtml, publicStorefrontProducts, buildDiscoveryItems, parseDiscoveryConfig, renderCatalogPage, renderProductPage, toSitemap, toChatGptFeed, toGoogleFeed } from "./discovery.ts";
@@ -182,6 +183,8 @@ const productSchema = z.object({
   marginEst: z.string(),
   priority: z.number(),
   aliexpressSearchUrl: z.string(),
+  aliexpressProductId: z.string().regex(/^\d{6,24}$/).optional(),
+  aliexpressSkuId: z.string().regex(/^\d{6,24}$/).optional(),
   contentAngle: z.string(),
   customerDescription: z.string().max(5000).optional(),
   publicDetailsApproved: z.boolean().optional(),
@@ -1370,9 +1373,36 @@ function checkoutAvailable() {
     (process.env.STRIPE_WEBHOOK_SECRET || "").startsWith("whsec_") &&
     adminPassword.length>=12 && Boolean(adminEmail) && (!isLive || (usePostgres && supportReady()));
 }
+const aliConfig = aliConfigFromEnv();
+const US_STATES = new Set("AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY".split(" "));
+// Per-customer shipping quote from the supplier. Falls back to the flat-rate policy if AliExpress is unavailable.
+app.post("/api/shipping/quote", async (request, response) => {
+  try {
+    const { items: requestedItems, state: requestedState, storefront: requestedStore } = request.body || {};
+    const state = String(requestedState || "").trim().toUpperCase();
+    if (!US_STATES.has(state)) return response.status(400).json({ error: "Enter a valid two-letter US state." });
+    const storefront = typeof requestedStore === "string" && /^[a-zA-Z0-9_-]{1,40}$/.test(requestedStore) ? requestedStore : "general";
+    const catalog = (await getProductsDb()).filter((product: any) => !requiresSafetyReview(product));
+    const items = authoritativeCart(requestedItems, catalog, storefront);
+    const lines = items.map((item: any) => {
+      const product: any = catalog.find((p: any) => p.id === item.productId);
+      return { productId: item.productId, quantity: item.quantity, aliProductId: product?.aliexpressProductId, aliSkuId: product?.aliexpressSkuId };
+    });
+    const subtotal = items.reduce((total: number, item: any) => total + Math.round(item.price * 100) * item.quantity, 0);
+    const flat = subtotal >= Math.round(freeShippingThreshold * 100) ? 0 : Math.round(flatShipping * 100);
+    const quote = await quoteCartShipping(aliConfig, lines, { country: "US", provinceCode: state }, flat, fetch as any);
+    const shippingCents = subtotal >= Math.round(freeShippingThreshold * 100) ? 0 : quote.shippingCents;
+    const token = trackingSecret.length >= 32 ? signQuoteToken(trackingSecret, cartFingerprint(items, state), shippingCents) : undefined;
+    response.set("Cache-Control", "no-store").json({ shipping: shippingCents / 100, source: quote.source, etaDays: quote.etaDays, quoteToken: token });
+  } catch (error: any) {
+    if (error instanceof CheckoutValidationError) return response.status(400).json({ error: error.message });
+    console.error("Shipping quote failed:", error instanceof Error ? error.message : "unknown");
+    response.status(500).json({ error: "Could not calculate shipping." });
+  }
+});
 app.post("/api/create-checkout-session", async (request, response) => {
   try {
-    const { customerName, email, items: requestedItems, storefront: requestedStore, discountCode } = request.body;
+    const { customerName, email, items: requestedItems, storefront: requestedStore, discountCode, shippingQuote, shipToState } = request.body;
     const storefront = typeof requestedStore === "string" && /^[a-zA-Z0-9_-]{1,40}$/.test(requestedStore) ? requestedStore : "general";
     const cleanedEmail = String(email || "").trim();
     const cleanedName = String(customerName || "Customer").trim();
@@ -1422,7 +1452,14 @@ app.post("/api/create-checkout-session", async (request, response) => {
     const tax = Math.round(subtotal * taxRate);
     
     // Shipping and tax must come from server policy, not browser-provided totals.
-    const shipping = (isFreeShipping || subtotal >= Math.round(freeShippingThreshold * 100)) ? 0 : Math.round(flatShipping * 100);
+    let shipping = (isFreeShipping || subtotal >= Math.round(freeShippingThreshold * 100)) ? 0 : Math.round(flatShipping * 100);
+    let quotedState = "";
+    if (shippingQuote && shipping > 0) {
+      quotedState = String(shipToState || "").trim().toUpperCase();
+      const quoted = US_STATES.has(quotedState) ? verifyQuoteToken(trackingSecret, shippingQuote, cartFingerprint(items, quotedState)) : null;
+      if (quoted === null) return response.status(409).json({ error: "Your shipping quote expired. Please recalculate shipping." });
+      shipping = quoted;
+    }
 
     if (tax > 0) {
       lineItems.push({
@@ -1501,6 +1538,7 @@ app.post("/api/create-checkout-session", async (request, response) => {
         storefront: String(storefront || "general"),
         subtotal_cents: String(subtotal),
         shipping_cents: String(shipping),
+        quoted_state: quotedState,
         tax_cents: String(tax),
         discount_code: String(discountCode || ""),
       },

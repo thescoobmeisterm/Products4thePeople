@@ -80,6 +80,8 @@ export const AGENT_PRODUCT_EXAMPLE = {
   marginEst: "$12.50 est.",
   inventory: 0,
   aliexpressSearchUrl: "",
+  aliexpressProductId: "1005006123456789", // numeric product ID from the AliExpress URL (needed for live shipping quotes)
+  aliexpressSkuId: "12000038123456789", // numeric SKU/variant ID being sold
   contentAngle: "One-line angle for ads and the product page.",
   customerDescription: "Plain-language description shown to shoppers. No unverified claims.",
   images: [], // add paths returned by POST /api/agent/media
@@ -94,6 +96,7 @@ export const AGENT_RULES = [
   "Authenticate with header: Authorization: Bearer <agent key>. No cookies.",
   "PUT /api/agent/products/:id creates or updates a product. Status can only be Draft or Review.",
   "Active (live) products cannot be edited by agents. Publishing is done by the owner in the admin.",
+  "Set aliexpressProductId and aliexpressSkuId (digits only, from the AliExpress listing) so shipping can be quoted per customer.",
   "inventory must reflect verified supplier stock; use 0 until verified. Do not invent reviews, certifications, shipping times or refund promises.",
   "Upload photos with POST /api/agent/media {fileName, dataUrl: data:image/(png|jpeg|webp);base64,...} (max 8 MB) and put the returned path in images.",
   "Only use photos you have the right to use. Real product photos are required before the owner can publish.",
