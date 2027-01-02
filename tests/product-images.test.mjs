@@ -7,14 +7,14 @@ test('missing or blank product photos use only the honest placeholder', () => {
   assert.deepEqual(resolveProductImageUrls(undefined, [], normalize, placeholder), [placeholder]);
   assert.deepEqual(resolveProductImageUrls([' ', ''], ['  '], normalize, placeholder), [placeholder]);
 });
-test('explicit uploaded images maintain their exact variation order', () => {
-  assert.deepEqual(resolveProductImageUrls([' /uploads/front.jpg ', '/uploads/blue.jpg', '/uploads/red.jpg'], ['/uploads/packaging.jpg'], normalize, placeholder), ['/uploads/front.jpg', '/uploads/blue.jpg', '/uploads/red.jpg', '/uploads/packaging.jpg']);
+test('explicit gallery order is authoritative; legacy media is not appended', () => {
+  assert.deepEqual(resolveProductImageUrls([' /uploads/front.jpg ', '/uploads/blue.jpg', '/uploads/red.jpg'], ['/uploads/packaging.jpg'], normalize, placeholder), ['/uploads/front.jpg', '/uploads/blue.jpg', '/uploads/red.jpg']);
 });
 test('listing-only primary photos are shown consistently, without duplicates', () => {
   assert.deepEqual(resolveProductImageUrls(undefined, ['http://localhost:4000/uploads/p.jpg', '/uploads/p.jpg', '/uploads/p2.jpg'], normalize, placeholder), ['/uploads/p.jpg', '/uploads/p2.jpg']);
 });
-test('explicit photo followed by duplicate media preserves product order', () => {
-  assert.deepEqual(resolveProductImageUrls(['/uploads/p2.jpg', '/uploads/p.jpg'], ['/uploads/p.jpg', '/uploads/p3.jpg'], normalize, placeholder), ['/uploads/p2.jpg', '/uploads/p.jpg', '/uploads/p3.jpg']);
+test('explicit galleries exclude separate stale media, even if marked listing', () => {
+  assert.deepEqual(resolveProductImageUrls(['/uploads/p2.jpg', '/uploads/p.jpg'], ['/uploads/p.jpg', '/uploads/p3.jpg'], normalize, placeholder), ['/uploads/p2.jpg', '/uploads/p.jpg']);
 });
 import { isCatalogIllustration } from '../src/lib/catalogIllustrations.ts';
 test('legacy concept paths are labeled without a repository SKU mapping', () => {

@@ -10,6 +10,7 @@ import {
   CreditCard,
   Database,
   Download,
+  ExternalLink,
   FileUp,
   Globe2,
   Heart,
@@ -147,7 +148,7 @@ import {
 import { resolveProductImageUrls } from "./lib/productImages";
 import { consumerCopy, requiresSafetyReview } from "./lib/catalogCopy";
 import { selectCatalog, splitCartKey, hasRequiredOptions } from "./lib/storefrontSafety";
-import { parsePricingPolicy, parseCartStorage, chooseCheckoutStorefront, cartQuantityLimit, cartEstimates, selectedOptionLabels, type PricingPolicy } from "./lib/storefrontUX";
+import { parsePricingPolicy, parseCartStorage, chooseCheckoutStorefront, cartQuantityLimit, cartEstimates, selectedOptionLabels, adminProductLinks, requirePersistedContact, confirmLeadAfterSave, type PricingPolicy } from "./lib/storefrontUX";
 import { isCatalogIllustration } from "./lib/catalogIllustrations";
 import "./styles.css";
 
@@ -336,6 +337,8 @@ const pendingCheckoutKey = "p4tp-pending-checkout";
 const leadStorageKey = "p4tp-marketing-leads";
 const abandonedCartStorageKey = "p4tp-abandoned-carts";
 const emailPopupDismissedKey = "p4tp-email-popup-dismissed";
+// Only a browser-session UI flag; not an authentication credential or contact record.
+const leadJoinedKey = "p4tp-store-updates-joined-v1";
 const adminEmail = "admin@products4thepeople.com"; // display fallback, never proof of identity
 const storefrontApiBaseUrl = (import.meta.env.VITE_API_BASE_URL || "/api").replace(/\/$/, "");
 
@@ -1483,12 +1486,9 @@ function App() {
 
   const captureMarketingLead = async (lead: Omit<MarketingLead, "id" | "createdAt">) => {
     const normalizedEmail = lead.email.trim().toLowerCase();
-    if (!isValidEmail(normalizedEmail)) return;
-
-    setMarketingLeads((current) => upsertMarketingLead(current, { ...lead, email: normalizedEmail }));
-    
+    if (!isValidEmail(normalizedEmail)) throw new Error("Enter a valid email.");
     try {
-      await apiRequest(apiUrl("/contacts"), {
+      const response = await apiRequest(apiUrl("/contacts"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1502,12 +1502,15 @@ function App() {
           couponCode: lead.couponCode || "",
         }),
       });
+      await requirePersistedContact(response);
+      setMarketingLeads((current) => upsertMarketingLead(current, { ...lead, email: normalizedEmail }));
       if (view === "admin" && isAdminAuthed) {
         const contactResponse = await getContacts().catch(() => null);
         if (contactResponse?.contacts) setDbContacts(contactResponse.contacts);
       }
     } catch (e) {
       console.warn("Failed to sync newsletter contact capture to API backend:", e);
+      throw new Error("Could not confirm your subscription. Please try again.");
     }
 
     trackMarketingEvent("generate_lead", {
@@ -2038,7 +2041,9 @@ function App() {
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredProducts.map((product) => (
+                  {filteredProducts.map((product) => {
+                    const links = adminProductLinks(product, isProductPublished(product) && isStorePublished(stores[product.subdomain]) && !requiresSafetyReview(product));
+                    return (
                     <tr key={product.id}>
                       <td>
                         <strong>{product.name}</strong>
@@ -2066,23 +2071,42 @@ function App() {
                       <td>{product.inventory}</td>
                       <td className="hook">{product.contentAngle}</td>
                       <td>
-                        <div className="row-actions">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingProduct(product);
-                              setIsFormOpen(true);
-                            }}
-                          >
-                            Edit
-                          </button>
-                          <button className="danger-button" type="button" onClick={() => deleteProduct(product.id)}>
-                            <Trash2 size={15} />
-                          </button>
+                        <div className="product-row-actions">
+                          <div className="product-row-links" aria-label={`${product.name} links`}>
+                            {links.supplierHref ? (
+                              <a href={links.supplierHref} target="_blank" rel="noopener noreferrer" aria-label={`${links.supplierLabel} – ${product.name}`}>
+                                <ExternalLink size={14} aria-hidden="true" /> {links.supplierLabel}
+                              </a>
+                            ) : (
+                              <button type="button" disabled title="Add a valid HTTPS supplier URL in Edit product.">View AliExpress</button>
+                            )}
+                            {links.storefrontHref ? (
+                              <a href={links.storefrontHref} target="_blank" rel="noopener noreferrer" aria-label={`View on P4TP – ${product.name}`}>
+                                <ExternalLink size={14} aria-hidden="true" /> View on P4TP
+                              </a>
+                            ) : (
+                              <button type="button" disabled title="This product is not publicly available.">View on P4TP</button>
+                            )}
+                          </div>
+                          <div className="row-actions">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingProduct(product);
+                                setIsFormOpen(true);
+                              }}
+                            >
+                              Edit
+                            </button>
+                            <button className="danger-button" type="button" onClick={() => deleteProduct(product.id)} aria-label={`Delete ${product.name}`}>
+                              <Trash2 size={15} />
+                            </button>
+                          </div>
                         </div>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -5195,7 +5219,7 @@ function Storefront({
   mediaAssets: MediaAsset[];
   onBackToAdmin: () => void;
   onPlaceOrder: (order: OrderDraft) => Promise<string>;
-  onCaptureLead: (lead: Omit<MarketingLead, "id" | "createdAt">) => void;
+  onCaptureLead: (lead: Omit<MarketingLead, "id" | "createdAt">) => Promise<void>;
   onCaptureAbandonedCart: (cart: Omit<AbandonedCart, "id" | "status" | "updatedAt">) => void;
 }) {
   const [activeNiche, setActiveNiche] = React.useState<StorefrontMode>(initialMode);
@@ -5293,6 +5317,12 @@ function Storefront({
   const [leadEmail, setLeadEmail] = React.useState("");
   const [leadName, setLeadName] = React.useState("");
   const [leadPhone, setLeadPhone] = React.useState("");
+  const [leadJoined, setLeadJoined] = React.useState(() => {
+    try { return sessionStorage.getItem(leadJoinedKey) === "true"; }
+    catch { return false; }
+  });
+  const [leadCapturePending, setLeadCapturePending] = React.useState(false);
+  const leadCaptureLock = React.useRef(false);
   const [wantsSms, setWantsSms] = React.useState(false);
   const [isEmailPopupOpen, setIsEmailPopupOpen] = React.useState(false);
 
@@ -5609,7 +5639,8 @@ function Storefront({
   // Customer account/profile sync is disabled until verified customer authentication is implemented.
   // Guest checkout, local wishlist, and tokenized shipment tracking are available without an account.
   React.useEffect(() => {
-    if (!catalogAvailable || isCartDrawerOpen || selectedProduct || localStorage.getItem(emailPopupDismissedKey) === "true") return;
+    if (!catalogAvailable || isCartDrawerOpen || selectedProduct || leadJoined || currentUser || leadCapturePending) return;
+    try { if (localStorage.getItem(emailPopupDismissedKey) === "true") return; } catch { /* optional storage */ }
     const delayTimer = window.setTimeout(() => {
       setIsEmailPopupOpen(true);
     }, 15000);
@@ -5625,7 +5656,7 @@ function Storefront({
       window.clearTimeout(delayTimer);
       document.removeEventListener("mouseleave", handleMouseLeave);
     };
-  }, [catalogAvailable, isCartDrawerOpen, selectedProduct]);
+  }, [catalogAvailable, isCartDrawerOpen, selectedProduct, leadJoined, currentUser, leadCapturePending]);
 
   const detailProduct = detailProductId ? publicProducts.find((product) => product.id === detailProductId) : null;
   const leadNiche = detailProduct?.subdomain || activeNiche;
@@ -5890,38 +5921,58 @@ function Storefront({
     });
   };
 
-  const submitLead = (event: React.FormEvent<HTMLFormElement>, source: MarketingLead["source"]) => {
-    event.preventDefault();
-    const cleanEmail = leadEmail.trim();
-    const cleanPhone = normalizeLeadPhone(leadPhone);
-    const leadContactEmail = isValidEmail(cleanEmail) ? cleanEmail : phoneLeadEmail(cleanPhone);
-    if (!leadContactEmail) {
-      addToast("Enter an email or phone number to join.", "error");
-      return;
-    }
-
-    onCaptureLead({
-      email: leadContactEmail,
-      name: leadName,
-      source,
-      niche: leadNiche,
-      storeLabel: leadStoreLabel,
-      phone: cleanPhone || undefined,
-      wantsSms: wantsSms || undefined,
-    });
-    triggerTrack("email_capture");
-    addToast("You're on the list! Watch for offers and launch tests.", "success");
+  const markLeadJoined = () => {
+    setLeadJoined(true);
     setLeadEmail("");
     setLeadName("");
     setLeadPhone("");
     setWantsSms(false);
     setIsEmailPopupOpen(false);
-    localStorage.setItem(emailPopupDismissedKey, "true");
+    try { sessionStorage.setItem(leadJoinedKey, "true"); } catch { /* optional storage */ }
+    try { localStorage.setItem(emailPopupDismissedKey, "true"); } catch { /* optional storage */ }
+  };
+
+  const saveLead = async (source: MarketingLead["source"], couponCode?: string) => {
+    if (leadCaptureLock.current || leadJoined) return false;
+    const cleanEmail = leadEmail.trim();
+    const cleanPhone = normalizeLeadPhone(leadPhone);
+    const leadContactEmail = isValidEmail(cleanEmail) ? cleanEmail : phoneLeadEmail(cleanPhone);
+    if (!leadContactEmail) {
+      addToast("Enter an email or phone number to join.", "error");
+      return false;
+    }
+    leadCaptureLock.current = true;
+    setLeadCapturePending(true);
+    try {
+      await confirmLeadAfterSave(() => onCaptureLead({
+        email: leadContactEmail,
+        name: leadName,
+        source,
+        niche: leadNiche,
+        storeLabel: leadStoreLabel,
+        phone: cleanPhone || undefined,
+        wantsSms: wantsSms || undefined,
+        couponCode,
+      }), markLeadJoined);
+      triggerTrack("email_capture");
+      return true;
+    } catch {
+      addToast("Could not confirm your subscription. Please try again.", "error");
+      return false;
+    } finally {
+      leadCaptureLock.current = false;
+      setLeadCapturePending(false);
+    }
+  };
+
+  const submitLead = async (event: React.FormEvent<HTMLFormElement>, source: MarketingLead["source"]) => {
+    event.preventDefault();
+    if (await saveLead(source)) addToast("You're subscribed to store updates!", "success");
   };
 
   const dismissEmailPopup = () => {
     setIsEmailPopupOpen(false);
-    localStorage.setItem(emailPopupDismissedKey, "true");
+    try { localStorage.setItem(emailPopupDismissedKey, "true"); } catch { /* optional storage */ }
   };
 
   const syncProfileToBackend = async (_email:string, _name:string, _preferences:any, _savedCart:any) => {
@@ -6271,9 +6322,15 @@ function Storefront({
       <section className="email-capture-band" aria-label="Email offers">
         <div>
           <p>Store updates</p>
-          <h2>Get product and collection updates.</h2>
+          <h2>{leadJoined ? "You're subscribed!" : currentUser ? "You're signed in." : "Get product and collection updates."}</h2>
         </div>
-        <form onSubmit={(event) => submitLead(event, "inline")}>
+        {leadJoined || currentUser ? (
+          <div className="store-updates-confirmation" role="status">
+            <CheckCircle2 size={22} aria-hidden="true" />
+            <span>{leadJoined ? "Thanks for joining our store updates." : "Welcome back. Keep exploring our collections."}</span>
+          </div>
+        ) : (
+        <form onSubmit={(event) => submitLead(event, "inline")} aria-busy={leadCapturePending}>
           <input
             value={leadName}
             onChange={(event) => setLeadName(event.target.value)}
@@ -6291,10 +6348,11 @@ function Storefront({
             placeholder="Phone"
             type="tel"
           />
-          <button className="primary" type="submit">
-            Join
+          <button className="primary" type="submit" disabled={leadCapturePending}>
+            {leadCapturePending ? "Joining…" : "Join"}
           </button>
         </form>
+        )}
       </section>
 
 
@@ -6793,7 +6851,7 @@ function Storefront({
         />
       )}
 
-      {isEmailPopupOpen && (
+      {isEmailPopupOpen && !leadJoined && !currentUser && (
         <div className="modal-backdrop" role="presentation">
           <div
             className="email-capture-popup"
@@ -6908,44 +6966,20 @@ function Storefront({
                   </p>
                   
                   <form
-                    onSubmit={(event) => {
+                    onSubmit={async (event) => {
                       event.preventDefault();
                       if (!wheelResult) return;
-                      const cleanEmail = leadEmail.trim();
-                      const cleanPhone = normalizeLeadPhone(leadPhone);
-                      const leadContactEmail = isValidEmail(cleanEmail) ? cleanEmail : phoneLeadEmail(cleanPhone);
-                      if (!leadContactEmail) {
-                        addToast("Enter an email or phone number to claim your discount.", "error");
-                        return;
-                      }
-                      
-                      onCaptureLead({
-                        email: leadContactEmail,
-                        name: leadName,
-                        source: "wheel",
-                        niche: leadNiche,
-                        storeLabel: leadStoreLabel,
-                        phone: cleanPhone || undefined,
-                        wantsSms: wantsSms || undefined,
-                        couponCode: wheelResult.code !== "TRYAGAIN" ? wheelResult.code : undefined,
-                      });
-                      triggerTrack("email_capture");
-
-                      if (wheelResult.code !== "TRYAGAIN") {
-                        setAppliedCoupon(wheelResult.code);
-                        setConfirmation(`Coupon ${wheelResult.code} applied! Your ${wheelResult.label} discount is active.`);
-                        addToast(`Coupon ${wheelResult.code} applied to your cart.`, "success");
+                      const code = wheelResult.code !== "TRYAGAIN" ? wheelResult.code : undefined;
+                      if (!await saveLead("wheel", code)) return;
+                      if (code) {
+                        setAppliedCoupon(code);
+                        setConfirmation(`Coupon ${code} applied! Your ${wheelResult.label} discount is active.`);
+                        addToast(`Coupon ${code} applied to your cart.`, "success");
                       } else {
-                        addToast("You are on the list for the next offer drop.", "success");
+                        addToast("You're subscribed to store updates!", "success");
                       }
-
-                      setLeadEmail("");
-                      setLeadName("");
-                      setLeadPhone("");
-                      setWantsSms(false);
-                      setIsEmailPopupOpen(false);
-                      localStorage.setItem(emailPopupDismissedKey, "true");
                     }}
+                    aria-busy={leadCapturePending}
                     style={{ display: 'grid', gap: '8px', marginTop: '4px' }}
                   >
                     <input
@@ -6977,8 +7011,8 @@ function Storefront({
                       />
                       <span>Get shop notifications & offers via SMS</span>
                     </label>
-                    <button className="primary full" type="submit" style={{ minHeight: '44px', fontWeight: 900 }}>
-                      🎁 CLAIM DISCOUNT
+                    <button className="primary full" type="submit" disabled={leadCapturePending} style={{ minHeight: '44px', fontWeight: 900 }}>
+                      {leadCapturePending ? "Joining…" : "🎁 CLAIM DISCOUNT"}
                     </button>
                   </form>
                 </>
@@ -6997,7 +7031,6 @@ function Storefront({
             <div className="auth-body">
               <button type="button" className="primary full" onClick={() => setIsAuthOpen(false)}>Continue shopping</button>
               <button type="button" onClick={() => {setIsAuthOpen(false);setIsTrackOrderOpen(true)}}>Track my order</button>
-              <button type="button" onClick={() => {setIsAuthOpen(false);onBackToAdmin()}}>Administrator sign in</button>
             </div>
           </div>
         </div>
@@ -7377,8 +7410,12 @@ function Storefront({
 
           <div className="footer-column" style={{ minWidth: '220px' }}>
             <h4>Weekly Product Drops</h4>
+            {leadJoined || currentUser ? (
+              <p className="store-updates-confirmation" role="status">{leadJoined ? "You're subscribed to store updates." : "You're signed in."}</p>
+            ) : (
+            <>
             <p style={{ fontSize: '0.84rem', color: '#8c9ba5' }}>Subscribe to get exclusive early launch access.</p>
-            <form onSubmit={(event) => submitLead(event, "footer")} className="footer-newsletter">
+            <form onSubmit={(event) => submitLead(event, "footer")} className="footer-newsletter" aria-busy={leadCapturePending}>
               <input
                 value={leadEmail}
                 onChange={(event) => setLeadEmail(event.target.value)}
@@ -7387,8 +7424,10 @@ function Storefront({
                 type="email"
                 aria-label="Newsletter email"
               />
-              <button type="submit">Join</button>
+              <button type="submit" disabled={leadCapturePending}>{leadCapturePending ? "Joining…" : "Join"}</button>
             </form>
+            </>
+            )}
           </div>
         </div>
 
@@ -8030,7 +8069,7 @@ function ProductDetailPage({
       </button>
 
       <div className="product-detail-grid">
-        <div>
+        <div className="product-detail-media">
           <ProductCoverflowGallery product={product} images={images} externalActiveIndex={activeImageIndex} />
           {listingVideos.length > 0 && (
             <div className="listing-video-strip" aria-label={`${product.name} videos`}>

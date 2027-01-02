@@ -5182,3 +5182,82 @@ tr:last-child td {
 .storefront .help-support-card h2 { margin: 0 0 10px; font-size: 1.2rem; }
 .storefront .help-support-card p { margin: 0 0 8px; line-height: 1.6; }
 .storefront .help-support-card a { color: var(--modern-accent-text, #176c61); overflow-wrap:anywhere; }
+
+/* Keep the product gallery inside its own grid track at every viewport height.
+   An aspect-ratio plus viewport-based min-height previously forced the stage
+   wider than its track, painting photos and controls over product information. */
+.storefront .product-detail-media,
+.storefront .product-gallery {
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+}
+.storefront .coverflow-gallery {
+  grid-template-columns: minmax(0, 1fr);
+}
+.storefront .coverflow-stage {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 0;
+  aspect-ratio: 1.18 / 1;
+  isolation: isolate;
+  overflow: hidden;
+}
+.storefront .coverflow-card {
+  width: min(65%, 620px);
+  max-width: 100%;
+  max-height: 94%;
+  aspect-ratio: 1 / 1;
+}
+.storefront .coverflow-card img { display: block; }
+.storefront .coverflow-filmstrip {
+  min-width: 0;
+  grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
+}
+.storefront .product-detail-copy {
+  align-self: start;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.storefront .shop-card .product-image {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+.storefront .store-updates-confirmation {
+  color: #fff;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  line-height: 1.5;
+  font-size: .95rem;
+}
+.storefront .store-updates-confirmation svg { color: #86efac; flex: 0 0 auto; }
+@media (max-width: 560px) {
+  .storefront .coverflow-stage { aspect-ratio: 1 / 1; }
+  .storefront .coverflow-filmstrip { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+
+/* Private admin product shortcuts: keep both destinations beside Edit/Delete. */
+.product-row-actions { display: grid; gap: 8px; }
+.product-row-links { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.product-row-links :is(a, button) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 36px;
+  padding: 6px 9px;
+  border: 1px solid #d5dde2;
+  border-radius: 8px;
+  color: #176c61;
+  background: #fff;
+  font-size: .78rem;
+  font-weight: 700;
+  white-space: nowrap;
+  text-decoration: none;
+}
+.product-row-links a:hover { background: #e9f8f3; border-color: #176c61; }
+.product-row-links button:disabled { color: #6b7280; background: #f1f5f9; opacity: 1; cursor: not-allowed; }

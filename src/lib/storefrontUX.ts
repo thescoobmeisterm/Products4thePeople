@@ -66,3 +66,37 @@ export function selectedOptionLabels(variationsStr: string, options: Array<{
     return variation && option ? `${variation.label}: ${option.value}` : "";
   }).filter(Boolean).join(", ");
 }
+
+
+// Admin-only navigation: never construct links from an untrusted URL scheme.
+export function adminProductLinks(product: { id: string; aliexpressSearchUrl?: string }, published: boolean) {
+  let supplierHref: string | null = null;
+  let supplierLabel = "View AliExpress";
+  try {
+    const url = new URL(product.aliexpressSearchUrl?.trim() || "");
+    if (url.protocol === "https:" && !url.username && !url.password && url.hostname) {
+      supplierHref = url.href;
+      const isAliExpress = ["aliexpress.com", "aliexpress.us", "aliexpress.ru"].some(domain =>
+        url.hostname === domain || url.hostname.endsWith("." + domain));
+      supplierLabel = isAliExpress ? "View AliExpress" : "View supplier";
+    }
+  } catch { /* Blank, incomplete or invalid links should be disabled, not invented. */ }
+  return {
+    supplierHref,
+    supplierLabel,
+    storefrontHref: published && product.id.trim() ? "#product/" + encodeURIComponent(product.id) : null,
+  };
+}
+
+// Store updates must stay retryable unless the server confirms persistence.
+export async function requirePersistedContact(response: Pick<Response, "ok" | "json">): Promise<void> {
+  const result = await response.json().catch(() => null);
+  if (!response.ok || result?.ok !== true) {
+    throw new Error("Could not confirm your subscription. Please try again.");
+  }
+}
+
+export async function confirmLeadAfterSave(persist: () => Promise<void>, confirm: () => void): Promise<void> {
+  await persist();
+  confirm();
+}

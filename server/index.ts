@@ -146,15 +146,17 @@ function readDb(): DbSchema {
   }
 }
 
-function writeDb(data: DbSchema) {
+function writeDb(data: DbSchema): boolean {
   try {
     const dir = path.dirname(DB_FILE);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
     fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2), "utf-8");
+    return true;
   } catch (error) {
     console.error("Failed to write JSON DB:", error);
+    return false;
   }
 }
 
@@ -1091,7 +1093,11 @@ app.post("/api/contacts", async (request, response) => {
       createdAt: existing.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
-    writeDb(db);
+    if (!writeDb(db)) {
+      // The signup UI must remain retryable unless persistence actually succeeded.
+      response.status(503).json({ ok: false, error: "Could not save your subscription. Please try again." });
+      return;
+    }
     response.json({ ok: true, contact: db.contacts[email] });
     return;
   }

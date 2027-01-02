@@ -1,3 +1,12 @@
+## v1.26.2 - 2027-01-01 (review candidate)
+
+### Fixed
+- Contain coverflow galleries inside the media column at desktop, tablet and mobile sizes so photos never obscure product names, descriptions or controls.
+- Treat the explicitly saved product photo gallery as authoritative; do not append stale library images. Preserve existing images and variation order, and retain listing videos.
+- Replace signup forms with a confirmation only after the contact API confirms success; preserve entered information on failure and prevent duplicate submits. JSON contact-write failures now return a retryable 503 instead of a false success; regression coverage exercises a real failed write, explicit retry, and persisted readback.
+- Hide the public administrator sign-in link; the protected direct dashboard route and authenticated admin navigation remain available.
+- Add private admin product-table shortcuts for the saved supplier URL and public storefront detail page. Disable unavailable links without changing publication status.
+
 ## v1.26.1 — PR24 review hardening (candidate, not deployed)
 - Add independent CI, hardened production start, explicit tax gating, scoped upload limits, paid-stock shortage alerts/holds, owner refund runbook, and catalog/admin separation.
 

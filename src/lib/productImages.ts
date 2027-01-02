@@ -1,6 +1,6 @@
-/** Select only photos explicitly attached to this product. Preserve existing image order
- * (option.imageIndex refers to that order) and append additional listing-media photos.
- * Missing images use the caller's clearly labeled, non-product placeholder. */
+/** The saved product gallery is authoritative, including the order used by variations.
+ * Do not append separately attached media: old variants may remain in the library.
+ * Fall back to listing media only for products without any explicit gallery. */
 export function resolveProductImageUrls(
   productImages: readonly string[] | undefined,
   listingImageUrls: readonly string[],
@@ -8,8 +8,9 @@ export function resolveProductImageUrls(
   missingImage: string,
 ): string[] {
   const explicit = (productImages ?? []).map(normalize).filter(Boolean);
-  const added = new Set(explicit);
-  const result = [...explicit];
+  if (explicit.length) return explicit;
+  const added = new Set<string>();
+  const result: string[] = [];
   for (const url of listingImageUrls) {
     const normalized = normalize(url);
     if (normalized && !added.has(normalized)) {
